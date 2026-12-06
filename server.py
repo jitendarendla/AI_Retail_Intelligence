@@ -1,16 +1,19 @@
 import os
+import re
 import sys
 import io
 import json
+import time
 import uuid
 import datetime
 import warnings
+from collections import defaultdict, deque
 warnings.filterwarnings("ignore")
 
 import pandas as pd
 import numpy as np
 from typing import Optional, List
-from fastapi import FastAPI, Query, HTTPException, UploadFile, File, Form, Body, Depends, Request
+from fastapi import FastAPI, Query, HTTPException, UploadFile, File, Form, Body, Depends, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,19 +30,32 @@ from utils.rag_assistant import RAGAssistant
 from utils.schema_adapter import read_uploaded_dataframe, adapt_dataframe
 import database
 
+EXPOSE_API_DOCS = os.getenv("EXPOSE_API_DOCS", "false").strip().lower() == "true"
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "25") or "25") * 1024 * 1024
+SESSION_COOKIE_NAME = "retail_ai_session"
+
 app = FastAPI(
-    title="AI Retail Intelligence Platform API",
-    description="Enterprise Multi-Dataset Analysis Platform with PostgreSQL Database, Authentication & Real-Time Uploads",
-    version="4.0.0"
+    title="Retail AI Platform",
+    description="Enterprise Multi-Dataset Analytics Workspace",
+    version="4.0.0",
+    docs_url="/docs" if EXPOSE_API_DOCS else None,
+    redoc_url="/redoc" if EXPOSE_API_DOCS else None,
+    openapi_url="/openapi.json" if EXPOSE_API_DOCS else None,
 )
 
-# Enable CORS for all origins
+# Restrict CORS to explicit allowed origins
+_raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000")
+ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip()]
+_render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+if _render_url and _render_url not in ALLOWED_ORIGINS:
+    ALLOWED_ORIGINS.append(_render_url)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 ARCHIVE_DIR = os.path.join(os.path.dirname(__file__), "uploads_archive")
@@ -50,6 +66,35 @@ DATA_CACHE = {
 }
 
 RAG_ASSISTANTS_BY_DATASET = {}
+_AUTH_RATE_BUCKETS: dict[str, deque] = defaultdict(deque)
+_AUTH_RATE_LIMIT = 20
+_AUTH_RATE_WINDOW_SEC = 60
+
+
+def check_auth_rate_limit(request: Request):
+    """Sliding-window rate limiter on authentication & password endpoints."""
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    now = time.monotonic()
+    q = _AUTH_RATE_BUCKETS[client_ip]
+    while q and now - q[0] > _AUTH_RATE_WINDOW_SEC:
+        q.popleft()
+    if len(q) >= _AUTH_RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="Too many authentication attempts. Please wait a minute and try again.")
+    q.append(now)
+
+
+def _set_session_cookie(response: Response, request: Request, token: str):
+    is_https = request.url.scheme == "https" or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        max_age=7 * 24 * 3600,
+        path="/",
+    )
 
 
 def get_dataset_rag_assistant(dataset_id: str) -> RAGAssistant:
@@ -59,21 +104,22 @@ def get_dataset_rag_assistant(dataset_id: str) -> RAGAssistant:
     return RAG_ASSISTANTS_BY_DATASET[dataset_id]
 
 
-def extract_token_from_request(request: Request, token: Optional[str] = None) -> Optional[str]:
-    """Extract session token from Authorization Bearer header or query param."""
+def extract_token_from_request(request: Request) -> Optional[str]:
+    """Extract session token from Authorization Bearer header or HttpOnly session cookie (never URL query)."""
     auth_header = request.headers.get("Authorization", "").strip()
     if auth_header.lower().startswith("bearer "):
         bearer = auth_header[7:].strip()
         if bearer:
             return bearer
-    if token and token.strip():
-        return token.strip()
+    cookie_tok = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+    if cookie_tok:
+        return cookie_tok
     return None
 
 
-def get_current_user(request: Request, token: Optional[str] = Query(None)) -> dict:
+def get_current_user(request: Request) -> dict:
     """Authenticate API request and return user context."""
-    tok = extract_token_from_request(request, token)
+    tok = extract_token_from_request(request)
     if not tok:
         raise HTTPException(status_code=401, detail="Authentication required.")
     user = database.validate_session_token(tok)
@@ -82,14 +128,15 @@ def get_current_user(request: Request, token: Optional[str] = Query(None)) -> di
     return user
 
 
-def get_optional_user(request: Request, token: Optional[str] = Query(None)) -> Optional[dict]:
+def get_optional_user(request: Request) -> Optional[dict]:
     """Optionally authenticate request without raising if unauthenticated."""
-    tok = extract_token_from_request(request, token)
+    tok = extract_token_from_request(request)
     if not tok:
         return None
     return database.validate_session_token(tok)
 
-GOOGLE_CLIENT_ID = (os.getenv("GOOGLE_CLIENT_ID") or "815551152014-sfm7lgsvisfua5o1f2fh26o4r4d3kd0p.apps.googleusercontent.com").strip()
+
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 
 def clean_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
     """Universal adaptive cleaning & schema mapping pipeline for any uploaded dataset."""
@@ -264,14 +311,16 @@ def startup_event():
 # ==========================================
 
 @app.post("/api/auth/login")
-def api_login(payload: dict = Body(...)):
-    username = payload.get("username", "").strip()
-    password = payload.get("password", "").strip()
-    
+def api_login(request: Request, response: Response, payload: dict = Body(...)):
+    check_auth_rate_limit(request)
+    username = str(payload.get("username", "")).strip()
+    password = str(payload.get("password", "")).strip()
+
     auth_res = database.authenticate_user(username, password)
     if not auth_res:
         raise HTTPException(status_code=401, detail="Invalid username/email or password.")
-        
+
+    _set_session_cookie(response, request, auth_res["token"])
     return {
         "success": True,
         "token": auth_res["token"],
@@ -280,20 +329,22 @@ def api_login(payload: dict = Body(...)):
 
 
 @app.post("/api/auth/register")
-def api_register(payload: dict = Body(...)):
-    username = payload.get("username", "").strip()
-    email = payload.get("email", "").strip()
-    password = payload.get("password", "").strip()
-    full_name = payload.get("full_name", username).strip()
-    role = payload.get("role", "Retail Analyst").strip()
-    company = payload.get("company", "Enterprise Suite").strip()
+def api_register(request: Request, response: Response, payload: dict = Body(...)):
+    check_auth_rate_limit(request)
+    username = str(payload.get("username", "")).strip()
+    email = str(payload.get("email", "")).strip()
+    password = str(payload.get("password", "")).strip()
+    full_name = str(payload.get("full_name", username)).strip()
+    role = str(payload.get("role", "Retail Analyst")).strip()
+    company = str(payload.get("company", "Enterprise Suite")).strip()
 
     if not username or not email or not password:
         raise HTTPException(status_code=400, detail="Username, email, and password are required.")
 
     try:
-        user_info = database.create_user(username, email, password, full_name, role, company)
+        database.create_user(username, email, password, full_name, role, company)
         auth_res = database.authenticate_user(username, password)
+        _set_session_cookie(response, request, auth_res["token"])
         return {
             "success": True,
             "message": "User registered successfully.",
@@ -303,13 +354,18 @@ def api_register(payload: dict = Body(...)):
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as ex:
-        raise HTTPException(status_code=500, detail=f"Registration error: {ex}")
+        print(f"Registration error: {ex}")
+        raise HTTPException(status_code=500, detail="Registration could not be completed.")
 
 
 @app.post("/api/auth/google")
-def api_google_auth(payload: dict = Body(...)):
-    credential = payload.get("credential", "").strip()
-    access_token = payload.get("access_token", "").strip()
+def api_google_auth(request: Request, response: Response, payload: dict = Body(...)):
+    check_auth_rate_limit(request)
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(status_code=503, detail="Google OAuth is not configured on this server.")
+
+    credential = str(payload.get("credential", "")).strip()
+    access_token = str(payload.get("access_token", "")).strip()
 
     if not credential and not access_token:
         raise HTTPException(status_code=400, detail="Google credential or access token is required.")
@@ -325,11 +381,12 @@ def api_google_auth(payload: dict = Body(...)):
             if resp.ok:
                 user_info = resp.json()
             else:
-                raise HTTPException(status_code=401, detail="Failed to fetch user profile from Google with access token.")
+                raise HTTPException(status_code=401, detail="Failed to verify Google access token.")
         except HTTPException:
             raise
         except Exception as e_acc:
-            raise HTTPException(status_code=401, detail=f"Google access token verification error: {e_acc}")
+            print(f"Google access token verification error: {e_acc}")
+            raise HTTPException(status_code=401, detail="Google authentication failed.")
 
     # Case 2: Credential ID Token (from Google Identity Services)
     elif credential:
@@ -338,8 +395,7 @@ def api_google_auth(payload: dict = Body(...)):
             from google.auth.transport import requests as google_requests
             idinfo = id_token.verify_oauth2_token(credential, google_requests.Request(), GOOGLE_CLIENT_ID)
             user_info = idinfo
-        except Exception as e_verify:
-            print(f"google-auth verify note: {e_verify}, attempting tokeninfo endpoint fallback...")
+        except Exception:
             try:
                 import requests
                 resp = requests.get(f"https://oauth2.googleapis.com/tokeninfo?id_token={credential}", timeout=6)
@@ -354,7 +410,8 @@ def api_google_auth(payload: dict = Body(...)):
             except HTTPException:
                 raise
             except Exception as e_http:
-                raise HTTPException(status_code=401, detail=f"Google authentication failed: {e_http}")
+                print(f"Google authentication error: {e_http}")
+                raise HTTPException(status_code=401, detail="Google authentication failed.")
 
     if not user_info or not user_info.get("email"):
         raise HTTPException(status_code=400, detail="Could not extract verified email from Google account.")
@@ -365,62 +422,63 @@ def api_google_auth(payload: dict = Body(...)):
 
     try:
         auth_res = database.get_or_create_google_user(email=email, full_name=full_name, avatar=picture)
+        _set_session_cookie(response, request, auth_res["token"])
         return {
             "success": True,
             "token": auth_res["token"],
             "user": auth_res["user"]
         }
     except Exception as ex:
-        raise HTTPException(status_code=500, detail=f"Google sign-in error: {ex}")
+        print(f"Google sign-in error: {ex}")
+        raise HTTPException(status_code=500, detail="Google sign-in could not be completed.")
 
 
 @app.get("/api/auth/config")
 def api_auth_config():
     return {
-        "google_client_id": GOOGLE_CLIENT_ID
+        "google_enabled": bool(GOOGLE_CLIENT_ID),
+        "google_client_id": GOOGLE_CLIENT_ID if GOOGLE_CLIENT_ID else None,
     }
 
 
 @app.post("/api/auth/logout")
-def api_logout(payload: dict = Body(default={})):
-    token = payload.get("token", "").strip()
+def api_logout(request: Request, response: Response, payload: dict = Body(default={})):
+    token = extract_token_from_request(request) or str(payload.get("token", "")).strip()
     if token:
         database.invalidate_session_token(token)
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return {"success": True, "message": "Logged out successfully."}
 
 
 @app.get("/api/auth/me")
-def api_get_me(token: Optional[str] = Query(None)):
-    if not token:
-        raise HTTPException(status_code=401, detail="Missing authentication token.")
-    user = database.validate_session_token(token)
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid or expired session.")
-    return {"authenticated": True, "user": user}
+def api_get_me(current_user: dict = Depends(get_current_user)):
+    return {"authenticated": True, "user": current_user}
 
 
 @app.get("/api/profile")
-def api_get_profile(token: Optional[str] = Query(None)):
-    if not token:
-        raise HTTPException(status_code=401, detail="Missing authentication token.")
-    profile = database.get_user_profile_by_token(token)
+def api_get_profile(request: Request):
+    tok = extract_token_from_request(request)
+    if not tok:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    profile = database.get_user_profile_by_token(tok)
     if not profile:
         raise HTTPException(status_code=401, detail="Invalid or expired session.")
     return {"success": True, "user": profile}
 
 
 @app.put("/api/profile")
-def api_update_profile(payload: dict = Body(...)):
-    token = str(payload.get("token", "")).strip()
+def api_update_profile(request: Request, payload: dict = Body(...)):
+    token = extract_token_from_request(request) or str(payload.get("token", "")).strip()
     if not token:
-        raise HTTPException(status_code=401, detail="Missing authentication token.")
+        raise HTTPException(status_code=401, detail="Authentication required.")
 
     try:
         updated_user = database.update_user_profile(token, payload)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as ex:
-        raise HTTPException(status_code=500, detail=f"Profile update error: {ex}")
+        print(f"Profile update error: {ex}")
+        raise HTTPException(status_code=500, detail="Profile update could not be completed.")
 
     old_pw = str(payload.get("old_password", ""))
     new_pw = str(payload.get("new_password", ""))
@@ -428,6 +486,7 @@ def api_update_profile(payload: dict = Body(...)):
     password_changed = False
 
     if old_pw or new_pw or repeat_pw:
+        check_auth_rate_limit(request)
         if not old_pw or not new_pw or not repeat_pw:
             raise HTTPException(status_code=400, detail="Please fill in Old password, New password, and Repeat New Password to change your password.")
         if new_pw != repeat_pw:
@@ -438,7 +497,8 @@ def api_update_profile(payload: dict = Body(...)):
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
         except Exception as ex:
-            raise HTTPException(status_code=500, detail=f"Password update error: {ex}")
+            print(f"Password update error: {ex}")
+            raise HTTPException(status_code=500, detail="Password update could not be completed.")
 
     return {
         "success": True,
@@ -448,10 +508,11 @@ def api_update_profile(payload: dict = Body(...)):
 
 
 @app.post("/api/profile/password")
-def api_change_password(payload: dict = Body(...)):
-    token = str(payload.get("token", "")).strip()
+def api_change_password(request: Request, payload: dict = Body(...)):
+    check_auth_rate_limit(request)
+    token = extract_token_from_request(request) or str(payload.get("token", "")).strip()
     if not token:
-        raise HTTPException(status_code=401, detail="Missing authentication token.")
+        raise HTTPException(status_code=401, detail="Authentication required.")
 
     old_pw = str(payload.get("old_password", ""))
     new_pw = str(payload.get("new_password", ""))
@@ -468,7 +529,8 @@ def api_change_password(payload: dict = Body(...)):
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as ex:
-        raise HTTPException(status_code=500, detail=f"Password update error: {ex}")
+        print(f"Password update error: {ex}")
+        raise HTTPException(status_code=500, detail="Password update could not be completed.")
 
 
 # ==========================================
@@ -491,6 +553,8 @@ def api_list_datasets(current_user: dict = Depends(get_current_user)):
 
 @app.post("/api/datasets/select/{dataset_id}")
 def api_select_dataset(dataset_id: str, current_user: dict = Depends(get_current_user)):
+    if not re.match(r"^[a-zA-Z0-9_-]{1,50}$", dataset_id):
+        raise HTTPException(status_code=400, detail="Invalid dataset identifier.")
     user_id = current_user["user_id"]
     meta = database.set_active_dataset_in_db(dataset_id, user_id)
     if not meta:
@@ -530,6 +594,8 @@ def api_select_dataset(dataset_id: str, current_user: dict = Depends(get_current
 
 @app.delete("/api/datasets/{dataset_id}")
 def api_delete_dataset(dataset_id: str, current_user: dict = Depends(get_current_user)):
+    if not re.match(r"^[a-zA-Z0-9_-]{1,50}$", dataset_id):
+        raise HTTPException(status_code=400, detail="Invalid dataset identifier.")
     if dataset_id == "default":
         raise HTTPException(status_code=400, detail="Cannot delete default system dataset.")
 
@@ -549,16 +615,19 @@ def api_delete_dataset(dataset_id: str, current_user: dict = Depends(get_current
 @app.post("/api/upload")
 async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     user_id = current_user["user_id"]
-    filename = file.filename or "dataset.csv"
+    raw_filename = file.filename or "dataset.csv"
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", os.path.basename(raw_filename)).lstrip(".") or "dataset.csv"
     contents = await file.read()
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit.")
 
     try:
         try:
-            raw_df = read_uploaded_dataframe(filename, contents)
+            raw_df = read_uploaded_dataframe(safe_name, contents)
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
 
-        print(f"📥 Processing uploaded dataset for user {user_id}: {filename} ({len(raw_df):,} raw rows)...")
+        print(f"📥 Processing uploaded dataset for user {user_id}: {safe_name} ({len(raw_df):,} raw rows)...")
 
         # 1. Universal Schema Mapping & Cleaning
         try:
@@ -584,7 +653,6 @@ async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = 
         ds_dir = os.path.join(ARCHIVE_DIR, dataset_id)
         os.makedirs(ds_dir, exist_ok=True)
 
-        safe_name = os.path.basename(filename)
         raw_path = os.path.join(ds_dir, f"raw_{safe_name}")
         cleaned_path = os.path.join(ds_dir, "cleaned.csv")
         rfm_path = os.path.join(ds_dir, "rfm.csv")
@@ -657,7 +725,8 @@ async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = 
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error parsing uploaded dataset: {str(e)}")
+        print(f"Upload parsing error: {e}")
+        raise HTTPException(status_code=500, detail="Error parsing uploaded dataset.")
 
 
 # ==========================================
@@ -665,24 +734,13 @@ async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = 
 # ==========================================
 
 @app.get("/api/health")
-def api_health(current_user: Optional[dict] = Depends(get_optional_user)):
-    uid = current_user["user_id"] if current_user else None
-    db_stats = database.get_db_statistics(user_id=uid)
-    active_row = database.get_active_dataset_record(uid) if uid else None
-    return {
-        "status": "healthy",
-        "service": "AI Retail Intelligence Enterprise Suite",
-        "company": "Enterprise Suite",
-        "version": "4.0.0",
-        "database": db_stats,
-        "active_dataset_id": active_row["dataset_id"] if active_row else None
-    }
+def api_health():
+    return {"status": "healthy"}
 
 
 @app.get("/api/db/stats")
-def api_db_stats(current_user: Optional[dict] = Depends(get_optional_user)):
-    uid = current_user["user_id"] if current_user else None
-    return database.get_db_statistics(user_id=uid)
+def api_db_stats(current_user: dict = Depends(get_current_user)):
+    return database.get_db_statistics(user_id=current_user["user_id"])
 
 
 # ==========================================
@@ -1140,11 +1198,26 @@ web_dir = os.path.join(os.path.dirname(__file__), "web_frontend")
 os.makedirs(web_dir, exist_ok=True)
 
 @app.middleware("http")
-async def no_cache_middleware(request: Request, call_next):
+async def security_and_no_cache_middleware(request: Request, call_next):
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
     response.headers["Pragma"] = "no-cache"
     response.headers["Expires"] = "0"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' https://cdn.jsdelivr.net https://cdn.plot.ly https://unpkg.com https://accounts.google.com; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data: https:; "
+        "connect-src 'self' https://accounts.google.com https://oauth2.googleapis.com; "
+        "frame-src https://accounts.google.com; "
+        "base-uri 'self'; form-action 'self';"
+    )
     return response
 
 app.mount("/static", StaticFiles(directory=web_dir), name="static")

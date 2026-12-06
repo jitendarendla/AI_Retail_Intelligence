@@ -6,49 +6,62 @@ import secrets
 import datetime
 from typing import Optional, List, Dict, Any
 
-# PostgreSQL Database Configuration (supports Render DATABASE_URL or individual PG_* env vars)
+
+def _load_dotenv(env_path: str = ".env") -> None:
+    """Load local environment variables from .env file without overwriting host env vars."""
+    full_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), env_path)
+    if not os.path.exists(full_path):
+        return
+    try:
+        with open(full_path, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                key = k.strip()
+                val = v.strip().strip('"').strip("'")
+                if key:
+                    os.environ.setdefault(key, val)
+    except Exception:
+        pass
+
+
+_load_dotenv()
+
+# PostgreSQL Database Configuration (loaded strictly from environment variables)
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-PG_HOST = os.getenv("PG_HOST", "localhost")
-PG_PORT = int(os.getenv("PG_PORT", 5432))
-PG_USER = os.getenv("PG_USER", "postgre")
-PG_PASSWORD = os.getenv("PG_PASSWORD", "Sonu@801")
-PG_DBNAME = os.getenv("PG_DBNAME", "retail_intelligence")
+PG_HOST = os.getenv("PG_HOST", "localhost").strip()
+PG_PORT = int(os.getenv("PG_PORT", "5432") or "5432")
+PG_USER = os.getenv("PG_USER", "").strip()
+PG_PASSWORD = os.getenv("PG_PASSWORD", "").strip()
+PG_DBNAME = os.getenv("PG_DBNAME", "retail_intelligence").strip()
 
 
 def get_db_connection():
-    """Create and return a PostgreSQL connection with DictCursor."""
+    """Create and return a PostgreSQL connection with DictCursor using env credentials."""
     if DATABASE_URL:
         conn_url = DATABASE_URL
         if conn_url.startswith("postgres://"):
             conn_url = "postgresql://" + conn_url[len("postgres://"):]
         return psycopg2.connect(conn_url, cursor_factory=psycopg2.extras.DictCursor)
 
-    try:
-        conn = psycopg2.connect(
-            host=PG_HOST,
-            port=PG_PORT,
-            user=PG_USER,
-            password=PG_PASSWORD,
-            dbname=PG_DBNAME,
-            cursor_factory=psycopg2.extras.DictCursor
-        )
-        return conn
-    except Exception as e:
-        # Fallback to user 'postgres' if 'postgre' encounters credential issues
-        if PG_USER == "postgre":
-            try:
-                conn = psycopg2.connect(
-                    host=PG_HOST,
-                    port=PG_PORT,
-                    user="postgres",
-                    password=PG_PASSWORD,
-                    dbname=PG_DBNAME,
-                    cursor_factory=psycopg2.extras.DictCursor
-                )
-                return conn
-            except Exception:
-                pass
-        raise e
+    if not PG_USER or not PG_PASSWORD:
+        raise RuntimeError("Database credentials not configured. Set DATABASE_URL or PG_USER/PG_PASSWORD in environment.")
+
+    return psycopg2.connect(
+        host=PG_HOST,
+        port=PG_PORT,
+        user=PG_USER,
+        password=PG_PASSWORD,
+        dbname=PG_DBNAME,
+        cursor_factory=psycopg2.extras.DictCursor
+    )
+
+
+def _hash_session_token(raw_token: str) -> str:
+    """Hash session bearer tokens with SHA-256 before storing or querying in PostgreSQL."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def hash_password(password: str) -> tuple[str, str]:
@@ -143,25 +156,23 @@ def init_db():
     );
     """)
 
-    # Seed Default Users in PostgreSQL
-    seed_users = [
-        ("admin", "admin@retail-ai.com", "admin123", "System Administrator", "Platform Administrator", "Enterprise Suite", "👑"),
-        ("retailer", "retailer@retail-ai.com", "retailer123", "Elena Rostova", "Senior Retail Merchandiser", "Enterprise Suite", "🛍️"),
-        ("intern", "intern@retail-ai.com", "intern123", "AIML Intern", "AIML Data Scientist Intern", "Enterprise Suite", "🎓")
-    ]
+    # Optional demo user seeding only when explicitly configured via env
+    if os.getenv("SEED_DEMO_USERS", "").lower() == "true":
+        demo_pw = os.getenv("DEMO_ADMIN_PASSWORD", "").strip()
+        if demo_pw:
+            cursor.execute("SELECT id FROM users WHERE username = 'admin';")
+            if not cursor.fetchone():
+                p_hash, p_salt = hash_password(demo_pw)
+                cursor.execute("""
+                    INSERT INTO users (username, email, password_hash, salt, full_name, role, company, avatar)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                """, ("admin", "admin@retail-ai.com", p_hash, p_salt, "System Administrator", "Platform Administrator", "Enterprise Suite", "👑"))
 
-    for u_name, u_email, u_pass, u_full, u_role, u_comp, u_avatar in seed_users:
-        cursor.execute("SELECT id FROM users WHERE username = %s;", (u_name,))
-        if not cursor.fetchone():
-            p_hash, p_salt = hash_password(u_pass)
-            cursor.execute("""
-                INSERT INTO users (username, email, password_hash, salt, full_name, role, company, avatar)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
-            """, (u_name, u_email, p_hash, p_salt, u_full, u_role, u_comp, u_avatar))
-
-    # Seed Default Online Retail Dataset Record
+    # Seed Default Online Retail Dataset Record (for user 1 if present)
+    cursor.execute("SELECT id FROM users ORDER BY id LIMIT 1;")
+    first_user = cursor.fetchone()
     cursor.execute("SELECT dataset_id FROM datasets WHERE dataset_id = 'default';")
-    if not cursor.fetchone():
+    if first_user and not cursor.fetchone():
         cleaned_path = os.path.abspath("data/processed/cleaned_retail_data.csv")
         rfm_path = os.path.abspath("data/processed/rfm_data.csv")
         rules_path = os.path.abspath("data/processed/association_rules.csv")
@@ -217,6 +228,11 @@ def init_db():
 
 def create_user(username: str, email: str, password: str, full_name: str, role: str = "Retail Analyst", company: str = "Enterprise Suite", avatar: str = "🛍️") -> Dict[str, Any]:
     """Register a new user into PostgreSQL database."""
+    if not password or len(password) < 8:
+        raise ValueError("Password must be at least 8 characters long.")
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise ValueError("Please enter a valid email address.")
+
     conn = get_db_connection()
     conn.autocommit = True
     cursor = conn.cursor()
@@ -302,15 +318,16 @@ def get_or_create_google_user(email: str, full_name: str, avatar: Optional[str] 
         user_id = created_row["id"]
         user_dict = _user_row_to_dict(created_row)
 
-    # Generate Session Token
-    token = f"token_pg_{secrets.token_urlsafe(24)}"
+    # Generate Session Token (store SHA-256 hash in PostgreSQL)
+    token = f"token_pg_{secrets.token_urlsafe(32)}"
+    token_hash = _hash_session_token(token)
     now = datetime.datetime.now()
     expires = now + datetime.timedelta(days=7)
 
     cursor.execute("""
         INSERT INTO user_sessions (token, user_id, username, role, created_at, expires_at)
         VALUES (%s, %s, %s, %s, %s, %s);
-    """, (token, user_id, user_dict["username"], user_dict["role"], now, expires))
+    """, (token_hash, user_id, user_dict["username"], user_dict["role"], now, expires))
 
     cursor.close()
     conn.close()
@@ -340,15 +357,16 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
         conn.close()
         return None
 
-    # Generate Session Token
-    token = f"token_pg_{secrets.token_urlsafe(24)}"
+    # Generate Session Token (store SHA-256 hash in PostgreSQL)
+    token = f"token_pg_{secrets.token_urlsafe(32)}"
+    token_hash = _hash_session_token(token)
     now = datetime.datetime.now()
     expires = now + datetime.timedelta(days=7)
 
     cursor.execute("""
         INSERT INTO user_sessions (token, user_id, username, role, created_at, expires_at)
         VALUES (%s, %s, %s, %s, %s, %s);
-    """, (token, user_row["id"], user_row["username"], user_row["role"], now, expires))
+    """, (token_hash, user_row["id"], user_row["username"], user_row["role"], now, expires))
 
     user_dict = _user_row_to_dict(user_row)
     cursor.close()
@@ -361,18 +379,21 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
 
 
 def validate_session_token(token: str) -> Optional[Dict[str, Any]]:
-    """Validate session token against PostgreSQL user_sessions table."""
+    """Validate session token (hashed lookup) against PostgreSQL user_sessions table."""
     if not token:
         return None
+    token_hash = _hash_session_token(token)
     conn = get_db_connection()
+    conn.autocommit = True
     cursor = conn.cursor()
 
+    cursor.execute("DELETE FROM user_sessions WHERE expires_at <= CURRENT_TIMESTAMP;")
     cursor.execute("""
         SELECT s.*, u.full_name, u.email, u.company, u.avatar
         FROM user_sessions s
         JOIN users u ON s.user_id = u.id
         WHERE s.token = %s;
-    """, (token,))
+    """, (token_hash,))
     row = cursor.fetchone()
     cursor.close()
     conn.close()
@@ -380,7 +401,6 @@ def validate_session_token(token: str) -> Optional[Dict[str, Any]]:
     if not row:
         return None
 
-    # Check expiration
     if datetime.datetime.now() > row["expires_at"]:
         return None
 
@@ -428,10 +448,13 @@ def _user_row_to_dict(row) -> Dict[str, Any]:
 
 def invalidate_session_token(token: str):
     """Remove session token upon logout."""
+    if not token:
+        return
+    token_hash = _hash_session_token(token)
     conn = get_db_connection()
     conn.autocommit = True
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM user_sessions WHERE token = %s;", (token,))
+    cursor.execute("DELETE FROM user_sessions WHERE token = %s;", (token_hash,))
     cursor.close()
     conn.close()
 
@@ -440,6 +463,7 @@ def get_user_profile_by_token(token: str) -> Optional[Dict[str, Any]]:
     """Fetch complete user profile fields from PostgreSQL for a valid session token."""
     if not token:
         return None
+    token_hash = _hash_session_token(token)
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
@@ -447,7 +471,7 @@ def get_user_profile_by_token(token: str) -> Optional[Dict[str, Any]]:
         FROM user_sessions s
         JOIN users u ON s.user_id = u.id
         WHERE s.token = %s AND s.expires_at > CURRENT_TIMESTAMP;
-    """, (token,))
+    """, (token_hash,))
     row = cursor.fetchone()
     cursor.close()
     conn.close()
@@ -533,8 +557,8 @@ def change_user_password(token: str, old_password: str, new_password: str) -> No
     if not session:
         raise ValueError("Invalid or expired session. Please sign in again.")
 
-    if not new_password or len(new_password) < 6:
-        raise ValueError("New password must be at least 6 characters long.")
+    if not new_password or len(new_password) < 8:
+        raise ValueError("New password must be at least 8 characters long.")
 
     conn = get_db_connection()
     conn.autocommit = True
@@ -779,53 +803,24 @@ def log_chat_query(dataset_id: str, username: str, query: str, response: str, is
 
 
 def get_db_statistics(user_id: Optional[int] = None) -> Dict[str, Any]:
-    """Provide PostgreSQL production database health and statistics metrics."""
+    """Check database connectivity without exposing internal infrastructure or global counts."""
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-
-        cursor.execute("SELECT COUNT(*) as cnt FROM users;")
-        total_users = cursor.fetchone()["cnt"]
-
+        cursor.execute("SELECT 1;")
+        user_datasets = 0
         if user_id is not None:
             cursor.execute("SELECT COUNT(*) as cnt FROM datasets WHERE user_id = %s;", (user_id,))
-        else:
-            cursor.execute("SELECT COUNT(*) as cnt FROM datasets;")
-        total_datasets = cursor.fetchone()["cnt"]
-
-        cursor.execute("SELECT COUNT(*) as cnt FROM user_sessions;")
-        active_sessions = cursor.fetchone()["cnt"]
-
-        cursor.execute("SELECT COUNT(*) as cnt FROM chat_logs;")
-        total_chats = cursor.fetchone()["cnt"]
-
-        cursor.execute("SELECT pg_database_size(current_database()) as size;")
-        db_size_bytes = cursor.fetchone()["size"]
-
-        cursor.execute("SELECT version();")
-        version_str = cursor.fetchone()[0]
-
+            user_datasets = int(cursor.fetchone()["cnt"])
         cursor.close()
         conn.close()
 
         return {
-            "database_type": "PostgreSQL (Enterprise Relational DB)",
-            "database_host": PG_HOST,
-            "database_port": PG_PORT,
-            "database_user": PG_USER,
-            "database_name": PG_DBNAME,
-            "database_size_kb": round(db_size_bytes / 1024, 2),
-            "total_registered_users": total_users,
-            "total_archived_datasets": total_datasets,
-            "active_sessions": active_sessions,
-            "total_logged_chat_queries": total_chats,
-            "version": version_str.split("on")[0].strip(),
-            "status": "HEALTHY_AND_CONNECTED"
+            "status": "HEALTHY_AND_CONNECTED",
+            "user_datasets": user_datasets,
         }
-    except Exception as e:
+    except Exception:
         return {
-            "database_type": "PostgreSQL",
-            "database_host": PG_HOST,
-            "database_port": PG_PORT,
-            "status": f"ERROR: {str(e)}"
+            "status": "DISCONNECTED",
+            "user_datasets": 0,
         }

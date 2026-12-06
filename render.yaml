@@ -14,7 +14,13 @@ services:
           name: retail-ai-db
           property: connectionString
       - key: GOOGLE_CLIENT_ID
-        value: 815551152014-sfm7lgsvisfua5o1f2fh26o4r4d3kd0p.apps.googleusercontent.com
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: EXPOSE_API_DOCS
+        value: "false"
+      - key: MAX_UPLOAD_MB
+        value: "25"
 
 databases:
   - name: retail-ai-db

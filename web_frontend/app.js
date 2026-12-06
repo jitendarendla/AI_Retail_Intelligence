@@ -100,6 +100,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // Initialize View Navigation & App
+    if (window.lucide) lucide.createIcons();
     initViewRouter();
     initAuth();
     initDashboardNav();
@@ -107,13 +108,23 @@ document.addEventListener('DOMContentLoaded', () => {
     initProfileHandlers();
     initEventListeners();
 
-    // Toast Notification System
+    function escapeHtml(val) {
+        if (val === null || val === undefined) return '';
+        return String(val)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    // Toast Notification System (plain text safe against XSS)
     function showToast(message, type = 'success') {
         const container = document.getElementById('toastContainer');
         const toast = document.createElement('div');
         toast.className = 'toast';
         toast.style.borderColor = type === 'success' ? '#10A37F' : (type === 'info' ? '#383838' : '#EF4444');
-        toast.innerHTML = message;
+        toast.textContent = String(message || '');
         container.appendChild(toast);
         setTimeout(() => {
             toast.style.opacity = '0';
@@ -123,11 +134,15 @@ document.addEventListener('DOMContentLoaded', () => {
     window.showToast = showToast;
 
     // Contact Form Handler
-    window.submitContactForm = function() {
-        const name = document.getElementById('contactName').value.trim();
-        showToast(`Thank you ${name}. Your message has been received.`);
-        document.getElementById('contactForm').reset();
-    };
+    const contactForm = document.getElementById('contactForm');
+    if (contactForm) {
+        contactForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            const name = document.getElementById('contactName').value.trim();
+            showToast(`Thank you ${name}. Your message has been received.`);
+            contactForm.reset();
+        });
+    }
 
     // ========================================================
     // 🧭 1. VIEW ROUTING (Home Page <-> Dashboard)
@@ -201,12 +216,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function isImageAvatar(avatar) {
-        return Boolean(
-            avatar && (
-                avatar.startsWith('http://') ||
-                avatar.startsWith('https://') ||
-                avatar.startsWith('data:image/')
-            )
+        if (!avatar || typeof avatar !== 'string') return false;
+        return (
+            avatar.startsWith('https://') ||
+            avatar.startsWith('http://') ||
+            /^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(avatar)
         );
     }
 
@@ -216,17 +230,27 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const badge = document.getElementById('userBadgeName');
         if (badge) {
-            const avatarHtml = hasImg
-                ? `<img src="${user.avatar}" alt="Avatar" style="width:18px; height:18px; border-radius:50%; vertical-align:middle; margin-right:6px; object-fit:cover;">`
-                : '';
-            badge.innerHTML = `${avatarHtml}${user.full_name || user.username}`;
+            badge.textContent = '';
+            if (hasImg) {
+                const img = document.createElement('img');
+                img.src = user.avatar;
+                img.alt = 'Avatar';
+                img.style.cssText = 'width:18px; height:18px; border-radius:50%; vertical-align:middle; margin-right:6px; object-fit:cover;';
+                badge.appendChild(img);
+            }
+            badge.appendChild(document.createTextNode(user.full_name || user.username || 'User'));
         }
 
         const renderAvatarInto = (elId) => {
             const el = document.getElementById(elId);
             if (!el) return;
+            el.innerHTML = '';
             if (hasImg) {
-                el.innerHTML = `<img src="${user.avatar}" alt="Avatar" style="width:68px; height:68px; border-radius:50%; object-fit:cover; display:block;">`;
+                const img = document.createElement('img');
+                img.src = user.avatar;
+                img.alt = 'Avatar';
+                img.style.cssText = 'width:68px; height:68px; border-radius:50%; object-fit:cover; display:block;';
+                el.appendChild(img);
             } else {
                 el.innerHTML = `<i data-lucide="user" style="width:28px; height:28px; color:var(--text-primary);"></i>`;
             }
@@ -289,7 +313,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const token = localStorage.getItem('retail_ai_token');
         if (!token) return false;
         try {
-            const res = await authFetch(`/api/profile?token=${encodeURIComponent(token)}`);
+            const res = await authFetch('/api/profile');
             if (!res.ok) return false;
             const data = await res.json();
             if (data.success && data.user) {
@@ -330,7 +354,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // ========================================================
     // 🔐 2. AUTHENTICATION & GOOGLE OAUTH
     // ========================================================
-    let GOOGLE_CLIENT_ID = '815551152014-sfm7lgsvisfua5o1f2fh26o4r4d3kd0p.apps.googleusercontent.com';
+    let GOOGLE_CLIENT_ID = '';
 
     async function loadAuthConfig() {
         try {
@@ -342,6 +366,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
         } catch (e) {}
+
+        if (!GOOGLE_CLIENT_ID) {
+            document.querySelectorAll('.google-auth-wrapper, .auth-divider').forEach(el => {
+                el.style.display = 'none';
+            });
+        }
     }
 
     function initAuth() {
@@ -388,7 +418,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // Initialize Google Identity Services after checking runtime auth config
         loadAuthConfig().finally(() => {
-            initGoogleAuth();
+            if (GOOGLE_CLIENT_ID) {
+                initGoogleAuth();
+            }
         });
 
         // Login Action
@@ -403,15 +435,17 @@ document.addEventListener('DOMContentLoaded', () => {
         // Logout Action
         document.getElementById('btnLogout').addEventListener('click', async () => {
             const currentToken = localStorage.getItem('retail_ai_token');
-            if (currentToken) {
-                try {
-                    await fetch('/api/auth/logout', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({token: currentToken})
-                    });
-                } catch (e) {}
-            }
+            try {
+                await fetch('/api/auth/logout', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: Object.assign(
+                        { 'Content-Type': 'application/json' },
+                        currentToken ? { 'Authorization': `Bearer ${currentToken}` } : {}
+                    ),
+                    body: '{}'
+                });
+            } catch (e) {}
             localStorage.removeItem('retail_ai_token');
             localStorage.removeItem('retail_ai_user');
             resetDashboardState();
@@ -424,6 +458,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let googleTokenClient = null;
 
     function initGoogleAuth() {
+        if (!GOOGLE_CLIENT_ID) return;
         if (window.google && window.google.accounts) {
             // 1. Initialize Credential ID client
             if (window.google.accounts.id) {
@@ -837,20 +872,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
         datasets.forEach(d => {
             const tr = document.createElement('tr');
+            const safeId = escapeHtml(d.dataset_id);
             tr.innerHTML = `
                 <td>${d.is_active ? '<span class="pill pill-emerald">Active</span>' : '<span class="pill pill-indigo">Archived</span>'}</td>
-                <td><strong>${d.filename}</strong></td>
-                <td>${d.upload_time}</td>
-                <td>${d.cleaned_rows.toLocaleString()}</td>
-                <td><strong>£${d.total_revenue.toLocaleString()}</strong></td>
-                <td>${d.total_customers.toLocaleString()}</td>
-                <td>${d.total_products.toLocaleString()}</td>
+                <td><strong>${escapeHtml(d.filename)}</strong></td>
+                <td>${escapeHtml(d.upload_time)}</td>
+                <td>${Number(d.cleaned_rows || 0).toLocaleString()}</td>
+                <td><strong>£${Number(d.total_revenue || 0).toLocaleString()}</strong></td>
+                <td>${Number(d.total_customers || 0).toLocaleString()}</td>
+                <td>${Number(d.total_products || 0).toLocaleString()}</td>
                 <td>
                     ${d.is_active ? 
                         '<span style="color:#10B981; font-weight:600; font-size:0.8125rem;">Active</span>' : 
                         `<div style="display:flex; gap:6px;">
-                            <button class="btn-secondary btn-select-ds" data-id="${d.dataset_id}" style="padding:4px 10px; font-size:0.75rem;">Select</button>
-                            ${!d.is_default ? `<button class="btn-secondary btn-delete-ds" data-id="${d.dataset_id}" style="padding:4px 8px; font-size:0.75rem; color:#F87171;">Delete</button>` : ''}
+                            <button class="btn-secondary btn-select-ds" data-id="${safeId}" style="padding:4px 10px; font-size:0.75rem;">Select</button>
+                            ${!d.is_default ? `<button class="btn-secondary btn-delete-ds" data-id="${safeId}" style="padding:4px 8px; font-size:0.75rem; color:#F87171;">Delete</button>` : ''}
                         </div>`}
                 </td>
             `;
@@ -1002,8 +1038,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         async function uploadDatasetFile(file) {
+            const safeName = escapeHtml(file.name);
             statusDiv.style.display = 'block';
-            statusDiv.innerHTML = `<span style="color:var(--text-secondary);">Processing <strong>${file.name}</strong> and running analytical models...</span>`;
+            statusDiv.innerHTML = `<span style="color:var(--text-secondary);">Processing <strong>${safeName}</strong> and running analytical models...</span>`;
 
             const formData = new FormData();
             formData.append('file', file);
@@ -1016,7 +1053,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 if (!res.ok) {
                     const err = await res.json();
-                    statusDiv.innerHTML = `<span style="color:#EF4444;">Upload error: ${err.detail || 'Upload failed.'}</span>`;
+                    statusDiv.innerHTML = `<span style="color:#EF4444;">Upload error: ${escapeHtml(err.detail || 'Upload failed.')}</span>`;
                     if (fileInput) fileInput.value = '';
                     return;
                 }
@@ -1027,7 +1064,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 statusDiv.innerHTML = `
                     <div style="color:#10A37F; font-weight:600; margin-bottom:6px;">Dataset analyzed and archived successfully.</div>
                     <div style="color:var(--text-secondary); margin-bottom:14px;">
-                        <strong>${file.name}</strong> — ${data.metadata.cleaned_rows.toLocaleString()} clean rows | £${data.metadata.total_revenue.toLocaleString()} revenue | ${data.metadata.total_customers.toLocaleString()} customers
+                        <strong>${safeName}</strong> — ${Number(data.metadata.cleaned_rows || 0).toLocaleString()} clean rows | £${Number(data.metadata.total_revenue || 0).toLocaleString()} revenue | ${Number(data.metadata.total_customers || 0).toLocaleString()} customers
                     </div>
                     <button type="button" id="btnGoDashboardAfterUpload" class="btn-primary" style="padding:8px 20px;">
                         View Dashboard Analysis
@@ -1179,7 +1216,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 };
 
                 const payload = {
-                    token,
                     first_name: getVal('profFirstName'),
                     last_name: getVal('profLastName'),
                     email: getVal('profEmailInput'),
@@ -1200,7 +1236,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (editErr) editErr.style.display = 'none';
 
                 try {
-                    const res = await fetch('/api/profile', {
+                    const res = await authFetch('/api/profile', {
                         method: 'PUT',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(payload)
@@ -1268,10 +1304,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 btnSavePassword.textContent = 'Updating...';
 
                 try {
-                    const res = await fetch('/api/profile/password', {
+                    const res = await authFetch('/api/profile/password', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ token, old_password, new_password, repeat_password })
+                        body: JSON.stringify({ old_password, new_password, repeat_password })
                     });
                     const data = await res.json();
 
@@ -1388,10 +1424,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 tbody.innerHTML = '<tr><td colspan="2" style="text-align:center; color:var(--text-muted); padding:16px;">No active dataset uploaded yet. Upload a file to view schema audit details.</td></tr>';
             } else {
                 tbody.innerHTML = `
-                    <tr><td>Active Dataset Filename</td><td><strong>${sumData.active_dataset.filename}</strong></td></tr>
-                    <tr><td>Cleaned Line Items</td><td>${sumData.summary.num_rows.toLocaleString()}</td></tr>
-                    <tr><td>Catalog SKUs Count</td><td>${sumData.summary.unique_counts.Description ? sumData.summary.unique_counts.Description.toLocaleString() : 'N/A'}</td></tr>
-                    <tr><td>Unique Customer Accounts</td><td>${sumData.summary.unique_counts.CustomerID ? sumData.summary.unique_counts.CustomerID.toLocaleString() : 'N/A'}</td></tr>
+                    <tr><td>Active Dataset Filename</td><td><strong>${escapeHtml(sumData.active_dataset.filename)}</strong></td></tr>
+                    <tr><td>Cleaned Line Items</td><td>${Number(sumData.summary.num_rows || 0).toLocaleString()}</td></tr>
+                    <tr><td>Catalog SKUs Count</td><td>${sumData.summary.unique_counts.Description ? Number(sumData.summary.unique_counts.Description).toLocaleString() : 'N/A'}</td></tr>
+                    <tr><td>Unique Customer Accounts</td><td>${sumData.summary.unique_counts.CustomerID ? Number(sumData.summary.unique_counts.CustomerID).toLocaleString() : 'N/A'}</td></tr>
                     <tr><td>Data Engine</td><td><span class="pill pill-emerald">Enterprise Analytics Core</span></td></tr>
                 `;
             }
@@ -1559,7 +1595,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (data.recommendations && data.recommendations.length > 0) {
                 formattedText += `<br><br><strong style="color:var(--text-primary);">Recommended Cross-Sell Items:</strong><ul style="margin-top:6px; padding-left:18px;">`;
                 data.recommendations.forEach(r => {
-                    formattedText += `<li style="color:#60A5FA; margin-bottom:4px;"><strong>${r}</strong></li>`;
+                    formattedText += `<li style="color:#60A5FA; margin-bottom:4px;"><strong>${escapeHtml(r)}</strong></li>`;
                 });
                 formattedText += `</ul>`;
             }
