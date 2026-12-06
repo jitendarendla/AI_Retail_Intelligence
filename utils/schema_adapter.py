@@ -15,6 +15,35 @@ def read_uploaded_dataframe(filename: str, contents: bytes) -> pd.DataFrame:
     lower = (filename or "").lower()
 
     if lower.endswith(".xlsx") or lower.endswith(".xls"):
+        # Stream .xlsx with openpyxl read_only mode first to cut peak RAM & parse time drastically
+        if lower.endswith(".xlsx"):
+            try:
+                import openpyxl
+                wb = openpyxl.load_workbook(io.BytesIO(contents), read_only=True, data_only=True)
+                try:
+                    df = pd.DataFrame()
+                    for sheet_name in wb.sheetnames:
+                        ws = wb[sheet_name]
+                        rows_iter = ws.iter_rows(values_only=True)
+                        header_row = next(rows_iter, None)
+                        if not header_row:
+                            continue
+                        headers = [
+                            str(h).strip() if h is not None and str(h).strip() else f"Column_{i + 1}"
+                            for i, h in enumerate(header_row)
+                        ]
+                        data_rows = [r for r in rows_iter if any(v is not None for v in r)]
+                        if data_rows:
+                            df = pd.DataFrame(data_rows, columns=headers)
+                            df = df.dropna(axis=1, how="all")
+                            if not df.empty:
+                                df.columns = [str(c).strip() for c in df.columns]
+                                return df
+                finally:
+                    wb.close()
+            except Exception:
+                pass
+
         excel_file = pd.ExcelFile(io.BytesIO(contents))
         df = pd.DataFrame()
         for sheet in excel_file.sheet_names:
@@ -120,22 +149,12 @@ def _detect_datetime_column(df: pd.DataFrame, used_cols: set) -> Optional[str]:
 
 
 def _format_id_series(series: pd.Series) -> pd.Series:
-    """Convert customer/order identifiers cleanly without failing on alphanumeric IDs."""
-    def _clean_val(val: object) -> str:
-        if pd.isna(val):
-            return ""
-        if isinstance(val, (int, np.integer)):
-            return str(int(val))
-        if isinstance(val, (float, np.floating)):
-            if np.isfinite(val) and float(val).is_integer():
-                return str(int(val))
-            return str(val).strip()
-        s = str(val).strip()
-        if s.endswith(".0") and s[:-2].lstrip("-").isdigit():
-            return s[:-2]
-        return s
-
-    return series.map(_clean_val)
+    """Vectorized clean formatting for numeric or alphanumeric identifiers."""
+    if pd.api.types.is_integer_dtype(series):
+        return series.astype(str)
+    s = series.where(series.notna(), "").astype(str).str.strip()
+    s = s.str.replace(r"\.0+$", "", regex=True)
+    return s.replace({"nan": "", "None": "", "NaT": "", "<NA>": ""})
 
 
 def _pick_best_categorical_col(df: pd.DataFrame, exclude: set) -> Optional[str]:

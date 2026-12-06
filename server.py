@@ -1,10 +1,12 @@
 import os
+import gc
 import re
 import sys
 import io
 import json
 import time
 import uuid
+import threading
 import datetime
 import warnings
 from collections import defaultdict, deque
@@ -64,6 +66,19 @@ os.makedirs(ARCHIVE_DIR, exist_ok=True)
 DATA_CACHE = {
     "datasets_registry": {}
 }
+MAX_CACHED_DATASETS = 2
+
+
+def _cache_dataset_entry(dataset_id: str, entry: dict):
+    """Store dataset entry in bounded LRU-like memory cache (prevents OOM on 512MB hosts)."""
+    reg = DATA_CACHE["datasets_registry"]
+    if dataset_id in reg:
+        reg.pop(dataset_id, None)
+    while len(reg) >= MAX_CACHED_DATASETS:
+        oldest_id = next(iter(reg))
+        reg.pop(oldest_id, None)
+    reg[dataset_id] = entry
+    gc.collect()
 
 RAG_ASSISTANTS_BY_DATASET = {}
 _AUTH_RATE_BUCKETS: dict[str, deque] = defaultdict(deque)
@@ -234,7 +249,8 @@ def load_dataset_from_storage(dataset_id: str, user_id: int) -> Optional[dict]:
             "rules": rules,
             "daily": daily
         }
-        DATA_CACHE["datasets_registry"][dataset_id] = entry
+        del blob_bytes, raw_df
+        _cache_dataset_entry(dataset_id, entry)
         return entry
     else:
         return None
@@ -273,7 +289,7 @@ def load_dataset_from_storage(dataset_id: str, user_id: int) -> Optional[dict]:
         "rules": rules,
         "daily": daily
     }
-    DATA_CACHE["datasets_registry"][dataset_id] = entry
+    _cache_dataset_entry(dataset_id, entry)
     return entry
 
 
@@ -612,121 +628,202 @@ def api_delete_dataset(dataset_id: str, current_user: dict = Depends(get_current
     return {"success": True, "message": "Dataset permanently removed from database archive."}
 
 
-@app.post("/api/upload")
-async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+_UPLOAD_JOBS: dict[str, dict] = {}
+_UPLOAD_JOBS_LOCK = threading.Lock()
+
+
+def _prune_old_upload_jobs():
+    now = time.monotonic()
+    with _UPLOAD_JOBS_LOCK:
+        stale = [jid for jid, info in _UPLOAD_JOBS.items() if now - info.get("created_at", now) > 1800]
+        for jid in stale:
+            _UPLOAD_JOBS.pop(jid, None)
+
+
+def _process_uploaded_dataset_sync(user_id: int, safe_name: str, contents: bytes) -> dict:
+    """Execute dataset parsing, schema adaptation, analytics, and persistence."""
+    try:
+        raw_df = read_uploaded_dataframe(safe_name, contents)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+    raw_row_count = len(raw_df)
+    print(f"📥 Processing uploaded dataset for user {user_id}: {safe_name} ({raw_row_count:,} raw rows)...")
+
+    try:
+        cleaned_df, schema_mapping = adapt_dataframe(raw_df)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    finally:
+        if 'raw_df' in locals():
+            del raw_df
+        gc.collect()
+
+    rfm_df = train_customer_segmentation(cleaned_df, save_artifacts=False)
+
+    try:
+        rules_df = generate_market_basket_rules(cleaned_df, save_artifacts=False)
+    except Exception as ex:
+        print(f"Warning mining rules: {ex}")
+        rules_df = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
+
+    daily_df = prepare_daily_sales(cleaned_df)
+
+    dataset_id = str(uuid.uuid4())[:8]
+    ds_dir = os.path.join(ARCHIVE_DIR, dataset_id)
+    os.makedirs(ds_dir, exist_ok=True)
+
+    raw_path = os.path.join(ds_dir, f"raw_{safe_name}")
+    cleaned_path = os.path.join(ds_dir, "cleaned.csv")
+    rfm_path = os.path.join(ds_dir, "rfm.csv")
+    rules_path = os.path.join(ds_dir, "rules.csv")
+    daily_path = os.path.join(ds_dir, "daily.csv")
+
+    with open(raw_path, "wb") as f:
+        f.write(contents)
+
+    cleaned_df.to_csv(cleaned_path, index=False)
+    rfm_df.to_csv(rfm_path, index=False)
+    rules_df.to_csv(rules_path, index=False)
+    daily_df.to_csv(daily_path, index=False)
+
+    upload_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    metadata = {
+        "dataset_id": dataset_id,
+        "user_id": user_id,
+        "filename": safe_name,
+        "file_path": raw_path,
+        "upload_time": upload_time,
+        "raw_rows": raw_row_count,
+        "cleaned_rows": len(cleaned_df),
+        "total_revenue": round(float(cleaned_df['TotalPrice'].sum()), 2),
+        "total_customers": int(cleaned_df['CustomerID'].nunique()),
+        "total_products": int(cleaned_df['Description'].nunique()),
+        "mined_rules": len(rules_df),
+        "schema_mapping": schema_mapping,
+        "is_default": False,
+        "is_active": True
+    }
+
+    database.save_dataset_record(metadata, {
+        "cleaned_path": cleaned_path,
+        "rfm_path": rfm_path,
+        "rules_path": rules_path,
+        "daily_path": daily_path,
+        "raw_blob": contents if len(contents) <= 8 * 1024 * 1024 else None,
+        "raw_filename": safe_name
+    }, set_active=True)
+
+    del contents
+    gc.collect()
+
+    _cache_dataset_entry(dataset_id, {
+        "metadata": metadata,
+        "df": cleaned_df,
+        "rfm": rfm_df,
+        "rules": rules_df,
+        "daily": daily_df
+    })
+
+    try:
+        assistant = get_dataset_rag_assistant(dataset_id)
+        assistant.build_knowledge_base(
+            cleaned_df,
+            rules_df,
+            rfm_df,
+            dataset_name=metadata.get("filename", "Active Dataset"),
+            save_to_disk=False
+        )
+    except Exception as ex:
+        print(f"RAG rebuild warning on upload: {ex}")
+
+    return {
+        "success": True,
+        "dataset_id": dataset_id,
+        "metadata": metadata
+    }
+
+
+def _run_upload_job(job_id: str, user_id: int, safe_name: str, contents: bytes):
+    try:
+        result = _process_uploaded_dataset_sync(user_id, safe_name, contents)
+        with _UPLOAD_JOBS_LOCK:
+            _UPLOAD_JOBS[job_id] = {
+                "status": "completed",
+                "user_id": user_id,
+                "created_at": time.monotonic(),
+                **result,
+            }
+    except HTTPException as he:
+        with _UPLOAD_JOBS_LOCK:
+            _UPLOAD_JOBS[job_id] = {
+                "status": "failed",
+                "user_id": user_id,
+                "created_at": time.monotonic(),
+                "detail": str(he.detail),
+            }
+    except Exception as ex:
+        print(f"Upload job error ({job_id}): {ex}")
+        with _UPLOAD_JOBS_LOCK:
+            _UPLOAD_JOBS[job_id] = {
+                "status": "failed",
+                "user_id": user_id,
+                "created_at": time.monotonic(),
+                "detail": "Error processing uploaded dataset.",
+            }
+    finally:
+        gc.collect()
+
+
+@app.post("/api/upload", status_code=202)
+def api_upload_dataset(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     user_id = current_user["user_id"]
     raw_filename = file.filename or "dataset.csv"
     safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", os.path.basename(raw_filename)).lstrip(".") or "dataset.csv"
-    contents = await file.read()
+    ext = os.path.splitext(safe_name)[1].lower()
+    if ext not in (".csv", ".tsv", ".txt", ".xlsx", ".xls"):
+        raise HTTPException(status_code=400, detail="Unsupported file format. Please upload a .csv, .tsv, .xlsx, or .xls file.")
+
+    contents = file.file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
     if len(contents) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit.")
 
-    try:
-        try:
-            raw_df = read_uploaded_dataframe(safe_name, contents)
-        except ValueError as ve:
-            raise HTTPException(status_code=400, detail=str(ve))
-
-        print(f"📥 Processing uploaded dataset for user {user_id}: {safe_name} ({len(raw_df):,} raw rows)...")
-
-        # 1. Universal Schema Mapping & Cleaning
-        try:
-            cleaned_df, schema_mapping = adapt_dataframe(raw_df)
-        except ValueError as ve:
-            raise HTTPException(status_code=400, detail=str(ve))
-
-        # 2. RFM Segmentation (isolated from global disk artifacts)
-        rfm_df = train_customer_segmentation(cleaned_df, save_artifacts=False)
-
-        # 3. Market Basket Rules (returns empty rules cleanly if single-item orders)
-        try:
-            rules_df = generate_market_basket_rules(cleaned_df, save_artifacts=False)
-        except Exception as ex:
-            print(f"Warning mining rules: {ex}")
-            rules_df = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
-
-        # 4. Daily Sales
-        daily_df = prepare_daily_sales(cleaned_df)
-
-        # 5. Disk Persistence & Storage
-        dataset_id = str(uuid.uuid4())[:8]
-        ds_dir = os.path.join(ARCHIVE_DIR, dataset_id)
-        os.makedirs(ds_dir, exist_ok=True)
-
-        raw_path = os.path.join(ds_dir, f"raw_{safe_name}")
-        cleaned_path = os.path.join(ds_dir, "cleaned.csv")
-        rfm_path = os.path.join(ds_dir, "rfm.csv")
-        rules_path = os.path.join(ds_dir, "rules.csv")
-        daily_path = os.path.join(ds_dir, "daily.csv")
-
-        with open(raw_path, "wb") as f:
-            f.write(contents)
-
-        cleaned_df.to_csv(cleaned_path, index=False)
-        rfm_df.to_csv(rfm_path, index=False)
-        rules_df.to_csv(rules_path, index=False)
-        daily_df.to_csv(daily_path, index=False)
-
-        upload_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        metadata = {
-            "dataset_id": dataset_id,
+    _prune_old_upload_jobs()
+    job_id = uuid.uuid4().hex[:12]
+    with _UPLOAD_JOBS_LOCK:
+        _UPLOAD_JOBS[job_id] = {
+            "status": "processing",
             "user_id": user_id,
             "filename": safe_name,
-            "file_path": raw_path,
-            "upload_time": upload_time,
-            "raw_rows": len(raw_df),
-            "cleaned_rows": len(cleaned_df),
-            "total_revenue": round(float(cleaned_df['TotalPrice'].sum()), 2),
-            "total_customers": int(cleaned_df['CustomerID'].nunique()),
-            "total_products": int(cleaned_df['Description'].nunique()),
-            "mined_rules": len(rules_df),
-            "schema_mapping": schema_mapping,
-            "is_default": False,
-            "is_active": True
+            "created_at": time.monotonic(),
         }
 
-        # 6. Save in PostgreSQL Database scoped to user_id (persist raw bytes up to 15 MB for container restarts)
-        database.save_dataset_record(metadata, {
-            "cleaned_path": cleaned_path,
-            "rfm_path": rfm_path,
-            "rules_path": rules_path,
-            "daily_path": daily_path,
-            "raw_blob": contents if len(contents) <= 15 * 1024 * 1024 else None,
-            "raw_filename": safe_name
-        }, set_active=True)
+    worker = threading.Thread(
+        target=_run_upload_job,
+        args=(job_id, user_id, safe_name, contents),
+        daemon=True,
+    )
+    worker.start()
 
-        # 7. Update In-Memory Cache
-        DATA_CACHE["datasets_registry"][dataset_id] = {
-            "metadata": metadata,
-            "df": cleaned_df,
-            "rfm": rfm_df,
-            "rules": rules_df,
-            "daily": daily_df
-        }
+    return {
+        "accepted": True,
+        "status": "processing",
+        "job_id": job_id,
+        "filename": safe_name,
+    }
 
-        # 8. Build Per-Dataset RAG Knowledge Base
-        try:
-            assistant = get_dataset_rag_assistant(dataset_id)
-            assistant.build_knowledge_base(
-                cleaned_df,
-                rules_df,
-                rfm_df,
-                dataset_name=metadata.get("filename", "Active Dataset"),
-                save_to_disk=False
-            )
-        except Exception as ex:
-            print(f"RAG rebuild warning on upload: {ex}")
 
-        return {
-            "success": True,
-            "dataset_id": dataset_id,
-            "metadata": metadata
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"Upload parsing error: {e}")
-        raise HTTPException(status_code=500, detail="Error parsing uploaded dataset.")
+@app.get("/api/upload/status/{job_id}")
+def api_upload_status(job_id: str, current_user: dict = Depends(get_current_user)):
+    if not re.match(r"^[a-fA-F0-9]{6,24}$", job_id):
+        raise HTTPException(status_code=400, detail="Invalid upload job identifier.")
+    with _UPLOAD_JOBS_LOCK:
+        job = _UPLOAD_JOBS.get(job_id)
+        if not job or job.get("user_id") != current_user["user_id"]:
+            raise HTTPException(status_code=404, detail="Upload job not found.")
+        return dict(job)
 
 
 # ==========================================
@@ -1208,6 +1305,7 @@ async def security_and_no_cache_middleware(request: Request, call_next):
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "script-src 'self' https://cdn.jsdelivr.net https://cdn.plot.ly https://unpkg.com https://accounts.google.com; "

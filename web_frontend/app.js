@@ -4,6 +4,26 @@ document.addEventListener('DOMContentLoaded', () => {
     let cachedHistoryDatasets = [];
     let handlingUnauthorized = false;
 
+    async function safeParseJson(res, fallbackMsg = 'Unexpected server response.') {
+        const text = await res.text();
+        if (!text) {
+            return {
+                detail: (res.status === 502 || res.status === 503 || res.status === 504)
+                    ? `Server timed out or restarted while handling this request (HTTP ${res.status}). Please wait a moment and try again.`
+                    : fallbackMsg
+            };
+        }
+        try {
+            return JSON.parse(text);
+        } catch (e) {
+            return {
+                detail: (res.status === 502 || res.status === 503 || res.status === 504)
+                    ? `Server timed out or ran out of memory (HTTP ${res.status}). Try a smaller file or wait a moment.`
+                    : fallbackMsg
+            };
+        }
+    }
+
     async function authFetch(url, options = {}) {
         const token = localStorage.getItem('retail_ai_token');
         const headers = Object.assign({}, options.headers || {});
@@ -11,7 +31,7 @@ document.addEventListener('DOMContentLoaded', () => {
             headers['Authorization'] = `Bearer ${token}`;
         }
 
-        const res = await fetch(url, { ...options, headers });
+        const res = await fetch(url, { ...options, credentials: 'same-origin', headers });
         if (res.status === 401 && !handlingUnauthorized) {
             handlingUnauthorized = true;
             localStorage.removeItem('retail_ai_token');
@@ -24,7 +44,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (typeof renderGoogleButtons === 'function') renderGoogleButtons();
             }
             showToast('Please sign in to access your workspace.', 'info');
-            setTimeout(() => { handlingUnauthorized = false; }, 1000);
+            setTimeout(() => { handlingUnauthorized = false; }, 1500);
         }
         return res;
     }
@@ -572,7 +592,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function handleGoogleAuthError(errMsg) {
         const errDiv = document.getElementById('loginError');
         if (errDiv) {
-            errDiv.innerHTML = `Google OAuth Notice: ${errMsg}<br><small style="color:var(--text-secondary);">Ensure <code>${window.location.origin}</code> is in <strong>Authorized JavaScript origins</strong> in Google Cloud Console.</small>`;
+            errDiv.innerHTML = `Google OAuth Notice: ${escapeHtml(errMsg)}<br><small style="color:var(--text-secondary);">Ensure <code>${escapeHtml(window.location.origin)}</code> is in <strong>Authorized JavaScript origins</strong> in Google Cloud Console.</small>`;
             errDiv.style.display = 'block';
         }
     }
@@ -590,21 +610,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const res = await fetch('/api/auth/google', {
                 method: 'POST',
+                credentials: 'same-origin',
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({access_token: accessToken})
             });
 
+            const data = await safeParseJson(res, 'Google sign-in failed.');
             if (!res.ok) {
-                const errData = await res.json();
                 if (succDiv) succDiv.style.display = 'none';
                 if (errDiv) {
-                    errDiv.textContent = errData.detail || 'Google sign-in failed.';
+                    errDiv.textContent = data.detail || 'Google sign-in failed.';
                     errDiv.style.display = 'block';
                 }
                 return;
             }
-
-            const data = await res.json();
             localStorage.setItem('retail_ai_token', data.token);
             localStorage.setItem('retail_ai_user', JSON.stringify(data.user));
 
@@ -650,21 +669,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const res = await fetch('/api/auth/google', {
                 method: 'POST',
+                credentials: 'same-origin',
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({credential: response.credential})
             });
 
+            const data = await safeParseJson(res, 'Google sign-in failed.');
             if (!res.ok) {
-                const errData = await res.json();
                 if (succDiv) succDiv.style.display = 'none';
                 if (errDiv) {
-                    errDiv.textContent = errData.detail || 'Google sign-in failed.';
+                    errDiv.textContent = data.detail || 'Google sign-in failed.';
                     errDiv.style.display = 'block';
                 }
                 return;
             }
-
-            const data = await res.json();
             localStorage.setItem('retail_ai_token', data.token);
             localStorage.setItem('retail_ai_user', JSON.stringify(data.user));
 
@@ -703,18 +721,17 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const res = await fetch('/api/auth/login', {
                 method: 'POST',
+                credentials: 'same-origin',
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({username, password})
             });
 
+            const data = await safeParseJson(res, 'Login failed.');
             if (!res.ok) {
-                const errData = await res.json();
-                errDiv.textContent = errData.detail || 'Login failed.';
+                errDiv.textContent = data.detail || 'Login failed.';
                 errDiv.style.display = 'block';
                 return;
             }
-
-            const data = await res.json();
             localStorage.setItem('retail_ai_token', data.token);
             localStorage.setItem('retail_ai_user', JSON.stringify(data.user));
 
@@ -747,6 +764,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const res = await fetch('/api/auth/register', {
                 method: 'POST',
+                credentials: 'same-origin',
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({
                     username,
@@ -758,15 +776,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 })
             });
 
+            const data = await safeParseJson(res, 'Registration failed.');
             if (!res.ok) {
-                const errData = await res.json();
-                errDiv.textContent = errData.detail || 'Registration failed.';
+                errDiv.textContent = data.detail || 'Registration failed.';
                 errDiv.style.display = 'block';
                 succDiv.style.display = 'none';
                 return;
             }
-
-            const data = await res.json();
             localStorage.setItem('retail_ai_token', data.token);
             localStorage.setItem('retail_ai_user', JSON.stringify(data.user));
 
@@ -790,6 +806,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 🗄️ 3. SYSTEM HEALTH & METRICS
     // ========================================================
     async function loadDbStatistics() {
+        if (!localStorage.getItem('retail_ai_token')) return;
         try {
             const res = await authFetch('/api/db/stats');
             if (!res.ok) return;
@@ -943,6 +960,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadDatasetHistory() {
+        if (!localStorage.getItem('retail_ai_token')) return;
         const res = await authFetch('/api/datasets');
         if (!res.ok) return;
         const data = await res.json();
@@ -1051,14 +1069,44 @@ document.addEventListener('DOMContentLoaded', () => {
                     body: formData
                 });
 
+                let data = await safeParseJson(res, 'Upload failed.');
                 if (!res.ok) {
-                    const err = await res.json();
-                    statusDiv.innerHTML = `<span style="color:#EF4444;">Upload error: ${escapeHtml(err.detail || 'Upload failed.')}</span>`;
+                    statusDiv.innerHTML = `<span style="color:#EF4444;">Upload error: ${escapeHtml(data.detail || 'Upload failed.')}</span>`;
                     if (fileInput) fileInput.value = '';
                     return;
                 }
 
-                const data = await res.json();
+                // Poll background upload job so large files never hit proxy HTTP timeouts
+                if (data.status === 'processing' && data.job_id) {
+                    const startedAt = Date.now();
+                    while (true) {
+                        const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+                        statusDiv.innerHTML = `<span style="color:var(--text-secondary);">Processing <strong>${safeName}</strong> and running analytical models... (${elapsedSec}s)</span>`;
+                        await new Promise(r => setTimeout(r, 1200));
+
+                        const pollRes = await authFetch(`/api/upload/status/${encodeURIComponent(data.job_id)}`);
+                        const pollData = await safeParseJson(pollRes, 'Could not check upload progress.');
+                        if (!pollRes.ok) {
+                            statusDiv.innerHTML = `<span style="color:#EF4444;">Upload error: ${escapeHtml(pollData.detail || 'Upload failed.')}</span>`;
+                            if (fileInput) fileInput.value = '';
+                            return;
+                        }
+                        if (pollData.status === 'completed') {
+                            data = pollData;
+                            break;
+                        }
+                        if (pollData.status === 'failed') {
+                            statusDiv.innerHTML = `<span style="color:#EF4444;">Upload error: ${escapeHtml(pollData.detail || 'Error processing uploaded dataset.')}</span>`;
+                            if (fileInput) fileInput.value = '';
+                            return;
+                        }
+                        if (Date.now() - startedAt > 180000) {
+                            statusDiv.innerHTML = `<span style="color:#EF4444;">Upload processing is taking longer than expected. Check the History tab shortly.</span>`;
+                            if (fileInput) fileInput.value = '';
+                            return;
+                        }
+                    }
+                }
                 if (fileInput) fileInput.value = '';
 
                 statusDiv.innerHTML = `
@@ -1241,7 +1289,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(payload)
                     });
-                    const data = await res.json();
+                    const data = await safeParseJson(res, 'Could not save profile changes.');
 
                     if (!res.ok) {
                         const errMsg = data.detail || 'Could not save profile changes.';
@@ -1309,7 +1357,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ old_password, new_password, repeat_password })
                     });
-                    const data = await res.json();
+                    const data = await safeParseJson(res, 'Could not update password.');
 
                     if (!res.ok) {
                         if (pwErr) {
@@ -1338,6 +1386,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 7. DASHBOARD DATA LOADERS (KPIs, Charts, Analytics)
     // ========================================================
     async function loadDashboard() {
+        if (!localStorage.getItem('retail_ai_token')) return;
         // 1. KPIs
         const kpiRes = await authFetch('/api/kpis');
         if (!kpiRes.ok) return;
@@ -1376,6 +1425,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadAnalytics() {
+        if (!localStorage.getItem('retail_ai_token')) return;
         // Weekday & Hourly Charts
         const whRes = await authFetch('/api/charts/weekday-hour');
         if (!whRes.ok) return;
@@ -1435,6 +1485,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadPrediction() {
+        if (!localStorage.getItem('retail_ai_token')) return;
         const horizonEl = document.getElementById('forecastHorizon');
         const modelEl = document.getElementById('forecastModelSelect');
         const horizon = horizonEl ? horizonEl.value : 14;
@@ -1464,6 +1515,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadCatalogProducts() {
+        if (!localStorage.getItem('retail_ai_token')) return;
         const res = await authFetch('/api/products');
         if (!res.ok) return;
         const data = await res.json();

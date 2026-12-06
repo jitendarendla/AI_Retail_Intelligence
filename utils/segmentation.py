@@ -65,13 +65,13 @@ def calculate_rfm(df: pd.DataFrame) -> pd.DataFrame:
     # Snapshot date for recency calculation (1 day after max date)
     snapshot_date = df_clean['InvoiceDate'].max() + pd.Timedelta(days=1)
 
-    rfm = df_clean.groupby('CustomerID').agg({
-        'InvoiceDate': lambda x: (snapshot_date - x.max()).days,  # Recency
-        'InvoiceNo': 'nunique',                                  # Frequency
-        'TotalPrice': 'sum'                                      # Monetary
-    }).reset_index()
-
-    rfm.columns = ['CustomerID', 'Recency', 'Frequency', 'Monetary']
+    rfm = df_clean.groupby('CustomerID', as_index=False).agg(
+        LastDate=('InvoiceDate', 'max'),
+        Frequency=('InvoiceNo', 'nunique'),
+        Monetary=('TotalPrice', 'sum'),
+    )
+    rfm['Recency'] = (snapshot_date - rfm['LastDate']).dt.days
+    rfm = rfm[['CustomerID', 'Recency', 'Frequency', 'Monetary']]
 
     # Clean any non-positive monetary values if positive ones exist
     pos_rfm = rfm[rfm['Monetary'] > 0].reset_index(drop=True)

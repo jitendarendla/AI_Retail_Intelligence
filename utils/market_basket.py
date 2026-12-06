@@ -2,6 +2,7 @@ import os
 import pandas as pd
 import numpy as np
 from mlxtend.frequent_patterns import apriori, fpgrowth, association_rules
+from mlxtend.preprocessing import TransactionEncoder
 import plotly.express as px
 import plotly.graph_objects as go
 
@@ -26,24 +27,37 @@ def generate_market_basket_rules(df: pd.DataFrame, min_support: float = 0.01, mi
     if len(multi_item_orders) < 2:
         return pd.DataFrame(columns=EMPTY_RULES_COLS)
 
+    # Bound baskets and top items for fast, low-memory mining (< 1 MB RAM, < 0.5s)
+    if len(multi_item_orders) > 2000:
+        multi_item_orders = multi_item_orders[-2000:]
+
     df_multi = df[df['InvoiceNo'].isin(multi_item_orders)]
-    top_items = df_multi['Description'].value_counts().head(800).index
+    top_items = df_multi['Description'].value_counts().head(100).index
     df_filtered = df_multi[df_multi['Description'].isin(top_items)]
 
     if df_filtered.empty:
         return pd.DataFrame(columns=EMPTY_RULES_COLS)
 
-    basket = (df_filtered.groupby(['InvoiceNo', 'Description'])['Quantity']
-              .sum().unstack().fillna(0))
-    basket_sets = (basket > 0)
+    transactions = (
+        df_filtered.groupby('InvoiceNo')['Description']
+        .apply(lambda s: list(dict.fromkeys(s.astype(str).tolist())))
+        .tolist()
+    )
+    transactions = [t for t in transactions if len(t) >= 2]
+    if len(transactions) < 2:
+        return pd.DataFrame(columns=EMPTY_RULES_COLS)
+
+    te = TransactionEncoder()
+    basket_arr = te.fit(transactions).transform(transactions)
+    basket_sets = pd.DataFrame(basket_arr, columns=te.columns_)
 
     frequent_itemsets = pd.DataFrame()
-    for sup in (min_support, 0.005, 0.002):
+    for sup in (min_support, 0.008):
         try:
-            frequent_itemsets = fpgrowth(basket_sets, min_support=sup, use_colnames=True)
+            frequent_itemsets = fpgrowth(basket_sets, min_support=sup, use_colnames=True, max_len=2)
         except Exception:
             try:
-                frequent_itemsets = apriori(basket_sets, min_support=sup, use_colnames=True)
+                frequent_itemsets = apriori(basket_sets, min_support=sup, use_colnames=True, max_len=2)
             except Exception:
                 frequent_itemsets = pd.DataFrame()
         if not frequent_itemsets.empty and (frequent_itemsets['itemsets'].apply(len) >= 2).any():

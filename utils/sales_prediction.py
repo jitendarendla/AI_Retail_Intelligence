@@ -1,8 +1,6 @@
 import os
 import pandas as pd
 import numpy as np
-import torch
-import torch.nn as nn
 
 try:
     from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
@@ -24,47 +22,59 @@ DAILY_SALES_PATH = os.path.join("data", "processed", "daily_sales.csv")
 
 # In-memory cache keyed by (num_days, total_revenue, model_type) to make slider horizon updates instant
 _FORECAST_CACHE = {}
+_TORCH_BUNDLE = None
 
 
-class SalesANN(nn.Module):
-    """Multi-Layer Perceptron (Artificial Neural Network) for daily sales regression."""
-    def __init__(self, input_dim: int):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, 32),
-            nn.ReLU(),
-            nn.Dropout(0.15),
-            nn.Linear(32, 16),
-            nn.ReLU(),
-            nn.Linear(16, 1),
-        )
+def _get_torch_models():
+    """Lazy-import PyTorch only when neural forecasting runs (saves ~180MB RSS at startup/upload)."""
+    global _TORCH_BUNDLE
+    if _TORCH_BUNDLE is not None:
+        return _TORCH_BUNDLE
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+    import torch
+    import torch.nn as nn
 
+    class SalesANN(nn.Module):
+        """Multi-Layer Perceptron (Artificial Neural Network) for daily sales regression."""
+        def __init__(self, input_dim: int):
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Linear(input_dim, 32),
+                nn.ReLU(),
+                nn.Dropout(0.15),
+                nn.Linear(32, 16),
+                nn.ReLU(),
+                nn.Linear(16, 1),
+            )
 
-class SalesLSTM(nn.Module):
-    """Hybrid LSTM sequence network fused with target-day calendar context."""
-    def __init__(self, seq_input_dim: int = 8, ctx_dim: int = 12):
-        super().__init__()
-        self.lstm = nn.LSTM(seq_input_dim, 16, num_layers=1, batch_first=True)
-        self.head = nn.Sequential(
-            nn.Linear(16 + ctx_dim, 24),
-            nn.ReLU(),
-            nn.Linear(24, 1),
-        )
+        def forward(self, x):
+            return self.net(x)
 
-    def forward(self, seq_x: torch.Tensor, ctx_x: torch.Tensor) -> torch.Tensor:
-        out, _ = self.lstm(seq_x)
-        combined = torch.cat([out[:, -1, :], ctx_x], dim=1)
-        return self.head(combined)
+    class SalesLSTM(nn.Module):
+        """Hybrid LSTM sequence network fused with target-day calendar context."""
+        def __init__(self, seq_input_dim: int = 8, ctx_dim: int = 12):
+            super().__init__()
+            self.lstm = nn.LSTM(seq_input_dim, 16, num_layers=1, batch_first=True)
+            self.head = nn.Sequential(
+                nn.Linear(16 + ctx_dim, 24),
+                nn.ReLU(),
+                nn.Linear(24, 1),
+            )
+
+        def forward(self, seq_x, ctx_x):
+            out, _ = self.lstm(seq_x)
+            combined = torch.cat([out[:, -1, :], ctx_x], dim=1)
+            return self.head(combined)
+
+    _TORCH_BUNDLE = (torch, nn, SalesANN, SalesLSTM)
+    return _TORCH_BUNDLE
 
 
 def prepare_daily_sales(df: pd.DataFrame) -> pd.DataFrame:
     """Aggregate total revenue per day."""
-    df_temp = df.copy()
-    df_temp["Date"] = pd.to_datetime(df_temp["InvoiceDate"]).dt.date
-    daily = df_temp.groupby("Date")["TotalPrice"].sum().reset_index()
+    dates = pd.to_datetime(df["InvoiceDate"]).dt.normalize()
+    daily = df.groupby(dates)["TotalPrice"].sum().reset_index()
+    daily.columns = ["Date", "TotalPrice"]
     daily["Date"] = pd.to_datetime(daily["Date"])
     daily = daily.sort_values("Date").reset_index(drop=True)
 
@@ -105,6 +115,7 @@ def _build_ann_features(daily_df: pd.DataFrame, max_lag: int) -> tuple[pd.DataFr
 
 
 def _train_ann(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
+    torch, nn, SalesANN, _ = _get_torch_models()
     n_days = len(daily)
     max_lag = 28 if n_days >= 45 else (7 if n_days >= 15 else 1)
     df_feat, feature_cols = _build_ann_features(daily, max_lag=max_lag)
@@ -179,6 +190,7 @@ def _train_ann(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
 
 
 def _train_lstm(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
+    torch, nn, _, SalesLSTM = _get_torch_models()
     y_raw = daily["TotalPrice"].values.astype(np.float32)
     dow_all = daily["Date"].dt.dayofweek.values
     dow_oh = np.eye(7, dtype=np.float32)[dow_all]
@@ -321,6 +333,7 @@ def forecast_future_sales(daily_df: pd.DataFrame, days_ahead: int = 14, model_ty
 
     # Only fall back to disk checkpoints if this dataset was not explicitly marked short/unbundled
     if bundle is None and cached is None:
+        torch, _, SalesANN, SalesLSTM = _get_torch_models()
         if model_key == "ann" and os.path.exists(ANN_MODEL_PATH):
             ckpt = torch.load(ANN_MODEL_PATH, weights_only=False)
             m = SalesANN(input_dim=len(ckpt["feature_cols"]))
@@ -344,6 +357,7 @@ def forecast_future_sales(daily_df: pd.DataFrame, days_ahead: int = 14, model_ty
             future_rows.append({"Date": next_date, "Predicted_Sales": avg_val, "Type": "Forecast"})
         return pd.DataFrame(future_rows)
 
+    torch, _, _, _ = _get_torch_models()
     model = bundle["model"]
     model.eval()
 
