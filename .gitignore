@@ -22,6 +22,7 @@ ENV/
 scratch/
 uploads_archive/
 *.log
+*.db
 
 # Unrelated subprojects / large local weights
 object-detection/

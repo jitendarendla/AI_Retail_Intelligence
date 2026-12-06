@@ -34,16 +34,18 @@ def main():
     rules_df = generate_market_basket_rules(cleaned_df, min_support=0.01, min_threshold=0.2)
     print(f"✅ Association Rules Mined: {len(rules_df)} rules generated.")
     
-    # 4. Sales Prediction
-    print("\n[MODULE 7] Training Sales Forecasting Model (Random Forest)...")
-    eval_results = train_sales_forecaster(cleaned_df)
-    print(f"✅ Sales Forecast Evaluation -> MAE: £{eval_results['mae']:,.2f} | RMSE: £{eval_results['rmse']:,.2f} | R²: {eval_results['r2']:.4f}")
+    # 4. Sales Prediction (LSTM & ANN)
+    print("\n[MODULE 7] Training Sales Forecasting Models (LSTM & ANN)...")
+    eval_results = train_sales_forecaster(cleaned_df, model_type="lstm", save_artifacts=True)
+    eval_ann = train_sales_forecaster(cleaned_df, model_type="ann", save_artifacts=True)
+    print(f"✅ LSTM Evaluation -> MAE: £{eval_results['mae']:,.2f} | RMSE: £{eval_results['rmse']:,.2f} | R²: {eval_results['r2']:.4f}")
+    print(f"✅ ANN  Evaluation -> MAE: £{eval_ann['mae']:,.2f} | RMSE: £{eval_ann['rmse']:,.2f} | R²: {eval_ann['r2']:.4f}")
     
-    # 5. RAG AI Assistant Vector Store
-    print("\n[MODULE 8] Building RAG Knowledge Base & FAISS Vector Store...")
+    # 5. RAG AI Assistant Knowledge Base
+    print("\n[MODULE 8] Building RAG Knowledge Base...")
     assistant = get_rag_assistant()
-    assistant.build_knowledge_base(cleaned_df, rules_df, rfm_df)
-    print("✅ FAISS Vector Database initialized successfully.")
+    assistant.build_knowledge_base(cleaned_df, rules_df, rfm_df, dataset_name="Online Retail.xlsx (Default)", save_to_disk=True)
+    print("✅ RAG Knowledge Base initialized successfully.")
     
     # 6. Export Reports
     print("\n[REPORTS] Exporting Analytics & Forecast Reports...")

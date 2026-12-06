@@ -1,183 +1,94 @@
-# 🛍️ AI Retail Intelligence Platform
-> **Sales Analytics, Customer Segmentation, Market Basket Analysis, Product Recommendation, Sales Prediction, and RAG AI Assistant**
+# Retail AI Intelligence Platform
 
-An end-to-end, production-ready AI/ML Web Platform built using **Python, Streamlit, Scikit-Learn, FP-Growth (Mlxtend), Plotly, FAISS, Sentence Transformers, and HuggingFace Transformers**.
-
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
-[![Streamlit App](https://img.shields.io/badge/Streamlit-1.30%2B-FF4B4B.svg)](https://streamlit.io/)
-[![Machine Learning](https://img.shields.io/badge/ML-Scikit--Learn-F7931E.svg)](https://scikit-learn.org/)
-[![GitHub Repo](https://img.shields.io/badge/GitHub-Repository-181717.svg)](https://github.com/jitendarendla/AI_Retail_Intelligence)
+An end-to-end **Retail Analytics, Customer Segmentation, Market Basket Analysis, Deep-Learning Sales Forecasting, and Dataset-Scoped AI Assistant** web application built with **FastAPI**, **PostgreSQL**, **PyTorch**, **Scikit-Learn**, **Mlxtend**, and a zero-build **HTML5 / CSS3 / Vanilla JS** frontend.
 
 ---
 
-## 📌 Project Architecture & Directory Structure
+## Project Structure
 
-```
+```text
 AI_Retail_Intelligence/
-│
 ├── data/
-│   ├── raw/
-│   │   └── Online Retail.xlsx
-│   └── processed/
-│       ├── cleaned_retail_data.csv
-│       ├── rfm_data.csv
-│       ├── daily_sales.csv
-│       └── association_rules.csv
+│   ├── raw/                        # Sample raw dataset (Online Retail.xlsx)
+│   └── processed/                  # Pre-processed analytics & RFM CSVs
 │
-├── notebooks/
-│   ├── 01_Data_Understanding.ipynb
-│   ├── 02_Data_Cleaning.ipynb
-│   ├── 03_Exploratory_Data_Analysis.ipynb
-│   ├── 04_Customer_Segmentation_RFM.ipynb
-│   ├── 05_Market_Basket_Analysis.ipynb
-│   ├── 06_Product_Recommendation_Engine.ipynb
-│   ├── 07_Sales_Prediction_RandomForest.ipynb
-│   ├── 08_AI_Assistant_RAG_FAISS.ipynb
-│   ├── 09_Streamlit_Dashboard_Guide.ipynb
-│   └── EDA_and_Modeling.ipynb
+├── models/                         # Saved ML & PyTorch model weights
+│   ├── kmeans_rfm.joblib           # RFM customer clustering model
+│   ├── scaler_rfm.joblib           # RFM feature scaler
+│   ├── sales_forecast_lstm.pt      # PyTorch LSTM forecasting checkpoint
+│   └── sales_forecast_ann.pt       # PyTorch ANN forecasting checkpoint
 │
-├── models/
-│   ├── kmeans_rfm.joblib
-│   ├── scaler_rfm.joblib
-│   └── sales_forecast_rf.joblib
-│
-├── dashboard/
-│   ├── app.py
-│   └── pages/
-│       ├── 1_🏠_Dashboard.py
-│       ├── 2_📈_Sales_Analytics.py
-│       ├── 3_👥_Customer_Segmentation.py
-│       ├── 4_🛒_Market_Basket_Analysis.py
-│       ├── 5_🤖_Product_Recommendation.py
-│       ├── 6_📊_Sales_Prediction.py
-│       ├── 7_💬_AI_Assistant.py
-│       └── 8_📄_Reports.py
-│
-├── reports/
-│   ├── PRESENTATION_PPT_GUIDE.md   <-- Full 15-Slide PPT Creation & Speaking Guide
-│   ├── retail_analytics_summary.csv
-│   ├── customer_segments_rfm.csv
-│   └── top_20_association_rules.csv
-│
-├── utils/
+├── utils/                          # Modular analytics & ML backend engine
 │   ├── __init__.py
-│   ├── data_loader.py
-│   ├── eda_analytics.py
-│   ├── segmentation.py
-│   ├── market_basket.py
-│   ├── sales_prediction.py
-│   └── rag_assistant.py
+│   ├── schema_adapter.py           # Universal CSV/TSV/XLSX/XLS reader & column mapper
+│   ├── data_loader.py              # Dataset loading & schema summary helpers
+│   ├── eda_analytics.py            # KPI & exploratory aggregations
+│   ├── segmentation.py             # RFM scoring & adaptive KMeans segmentation
+│   ├── market_basket.py            # FP-Growth / Apriori association rule mining
+│   ├── sales_prediction.py         # PyTorch LSTM & ANN daily revenue forecasters
+│   └── rag_assistant.py            # Strict active-dataset plain-English Q&A engine
 │
-├── vector_db/
-│   ├── faiss_index.bin
-│   └── product_metadata.pkl
+├── web_frontend/                   # Zero-build SPA frontend (Pure Black UI)
+│   ├── index.html                  # App shell, tabs, upload & profile modals
+│   ├── style.css                   # Responsive dark theme styling
+│   └── app.js                      # Auth, Chart.js dashboards, API client & chat UI
 │
-├── run_pipeline.py
-├── requirements.txt
+├── notebooks/                      # 10 exploratory & modeling Jupyter notebooks
+├── reports/                        # Exported summary CSVs & presentation guide
+├── vector_db/                      # Pre-built semantic index metadata
+│
+├── database.py                     # PostgreSQL connection, auth, sessions & per-user datasets
+├── server.py                       # FastAPI backend server & static SPA mount
+├── run_pipeline.py                 # Offline batch pipeline for model & report generation
+├── requirements.txt                # Python dependencies
+├── render.yaml                     # Render Blueprint (Web Service + Managed PostgreSQL)
+├── Procfile                        # Process entrypoint for production hosts
+├── runtime.txt                     # Python 3.11.11 version pin
 └── README.md
 ```
 
 ---
 
-## 🎯 Key Modules & Features
+## Key Capabilities
 
-### 1. Data Cleaning & Integrity Audit (`utils/data_loader.py`)
-- Automatic validation of dataset shape, missing values, duplicates, unique metrics.
-- Data cleaning pipeline: Filter `Quantity > 0`, `UnitPrice > 0`, drop missing `CustomerID`, remove cancelled orders (`InvoiceNo` starting with 'C').
-- Standardized 541,909 raw lines into **392,692 clean, high-integrity records** generating **£8,887,208.89** across **4,338 customers**.
-
-### 2. Exploratory Data Analysis (`utils/eda_analytics.py`)
-- Interactive Plotly visualizations for temporal trends, top products/customers, country contributions, order volume, and revenue distributions.
-- Executive KPI metrics: Total Revenue, Orders, Customers, Unique SKUs, Avg Order Value.
-
-### 3. Customer RFM Segmentation (`utils/segmentation.py`)
-- **RFM Analysis**: Recency ($R$), Frequency ($F$), Monetary ($M$) metrics per customer.
-- **Log-Scaled KMeans Clustering**: Log transformation $\log(1+x)$ + `StandardScaler` to handle heavy-tailed monetary distributions.
-- Maps customers into 4 target personas: **VIP Customers**, **Loyal Customers**, **Regular Customers**, and **At-Risk Customers**.
-
-### 4. Market Basket Analysis & Product Recommendations (`utils/market_basket.py`)
-- Binary transaction matrix construction & **FP-Growth Algorithm** (min support = 0.01).
-- Mining **1,030 association rules** evaluated on Support, Confidence, and Lift.
-- Real-time Product Recommendation Engine: Selected item $\rightarrow$ Top 5 co-purchased companion recommendations with bestseller fallback.
-
-### 5. Sales Prediction (`utils/sales_prediction.py`)
-- Daily sales aggregation across 305 operating days with calendar, lag (`lag_1`, `lag_7`, `lag_14`, `lag_30`), and rolling average features.
-- Supervised ML using **Random Forest Regressor** evaluated on MAE (£11,779.68), RMSE (£21,785.21), and $R^2$ Score (0.3280).
-- Interactive 1 to 60-day future sales forecasting.
-
-### 6. RAG AI Assistant (`utils/rag_assistant.py`)
-- Domain-specific Knowledge Base built from dataset analytics and association rules.
-- Vector search powered by **FAISS** vector store and `SentenceTransformer('all-MiniLM-L6-v2')`.
-- Natural Language Question Answering using context retrieval.
-
-### 7. Glassmorphic Web App (`dashboard/app.py`)
-- Custom Modern Dark Theme UI (`#0F172A`) with glassmorphism cards and glow borders.
-- Responsive sidebar navigation, global Date/Country filters, and instant CSV downloads.
+- **Per-User Isolated Workspaces & Auth:** Email/password registration, Google OAuth 2.0 Sign-In, editable user profiles, password updates, and strict per-user dataset isolation (`first-login` users start with a clean empty dashboard).
+- **Universal Dataset Ingestion (`utils/schema_adapter.py`):** Accepts `.csv`, `.tsv`, `.txt`, `.xlsx`, and `.xls` exports across multiple encodings/delimiters and automatically detects date, item, customer, order, location, price, quantity, and revenue columns.
+- **Executive Dashboard & Sales Analytics:** Real-time KPIs, monthly/daily/weekday/hourly revenue trends, top products/customers, and 4 RFM customer personas (**VIP**, **Loyal**, **Regular**, **At-Risk**).
+- **Deep-Learning Sales Forecasting (`utils/sales_prediction.py`):** Interactive 1–60 day revenue forecasting powered by PyTorch **LSTM** and **ANN** neural networks with MAE, RMSE, and $R^2$ evaluation metrics.
+- **Strict Dataset-Scoped AI Assistant (`utils/rag_assistant.py`):** Answers questions in plain human-readable English directly from the active dataset (KPIs, top/bottom items, pricing extremes, customer profiles, regional shares, custom columns, neural forecasts, and basket pairings) while declining unrelated or out-of-dataset queries.
+- **Render Container Persistence:** Uploaded files (up to 15 MB) are stored in PostgreSQL (`dataset_artifacts.raw_blob`) and rehydrated automatically if container storage resets.
 
 ---
 
-## 🚀 Quick Start & Installation
+## Local Setup
 
-### 1. Clone & Install Dependencies
-```bash
-git clone https://github.com/jitendarendla/AI_Retail_Intelligence.git
-cd AI_Retail_Intelligence
-pip install -r requirements.txt
-```
+1. **Install dependencies**
+   ```bash
+   pip install -r requirements.txt
+   ```
 
-### 2. Run Data & Model Pipeline
-Executes raw dataset cleaning, trains ML models, mines market basket rules, and builds the FAISS vector database:
-```bash
-python run_pipeline.py
-```
+2. **Configure PostgreSQL**
+   Set `DATABASE_URL` (or `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `PG_DBNAME`) and optionally `GOOGLE_CLIENT_ID`:
+   ```bash
+   export DATABASE_URL="postgresql://user:password@localhost:5432/retail_intelligence"
+   ```
 
-### 3. Launch Streamlit Web Application
-```bash
-streamlit run dashboard/app.py
-```
+3. **Run the web application**
+   ```bash
+   uvicorn server:app --host 127.0.0.1 --port 8000
+   ```
+   Open [http://localhost:8000](http://localhost:8000).
 
----
-
-## 📽️ PowerPoint (PPT) Presentation & Defense Blueprint
-
-For a complete slide-by-slide guide to building your presentation slides and word-for-word speaking scripts for your viva presentation, refer to:
-👉 **[reports/PRESENTATION_PPT_GUIDE.md](file:///c:/Users/jiten/Desktop/AI/reports/PRESENTATION_PPT_GUIDE.md)**
-
-### 15-Slide Presentation Structure Summary
-
-```
-Slide 1  : Title & Project Overview (Cover, Tech Stack, Repo Link)
-Slide 2  : Executive Summary & Business Need (Challenges vs AI Solutions)
-Slide 3  : System Architecture & Data Flow Diagram (Decoupled Pipeline)
-Slide 4  : Dataset Preprocessing & Cleaning (541k -> 392k Clean Records)
-Slide 5  : Exploratory Data Analysis (EDA Key Findings & Seasonality)
-Slide 6  : Customer RFM Segmentation (Log-Scaled KMeans k=4 Personas)
-Slide 7  : Market Basket Analysis (FP-Growth 1,030 Mined Rules & Lift Metrics)
-Slide 8  : AI Product Recommender Engine (Cross-Selling & Bestseller Fallback)
-Slide 9  : Daily Sales Prediction (Random Forest Autoregressive Model)
-Slide 10 : RAG AI Business Assistant (Sentence Transformers + FAISS)
-Slide 11 : Glassmorphic Web App (Streamlit Responsive UI & Filters)
-Slide 12 : Experimental Benchmarks & Validation Metrics Table
-Slide 13 : Step-by-Step Live Viva Demonstration Script
-Slide 14 : Strategic Business Impact & Future Scope
-Slide 15 : Examiner Viva Q&A Defense Cheatsheet (Top 12 Questions & Answers)
-```
+4. *(Optional)* Run the offline batch training pipeline:
+   ```bash
+   python run_pipeline.py
+   ```
 
 ---
 
-## 📊 Summary of Machine Learning Models & Metrics
+## Deploy on Render
 
-| Module | Machine Learning Algorithm | Evaluation Metric / Benchmark Output | Status |
-|---|---|---|:---:|
-| **Customer Segmentation** | KMeans Clustering ($k=4$) | VIP (713), Loyal (837), Regular (1,166), At Risk (1,622) | ✅ Verified |
-| **Market Basket Mining** | FP-Growth (min_support = 0.01) | 1,030 Association Rules (Max Lift: 18.53) | ✅ Verified |
-| **Sales Forecasting** | Random Forest Regressor | MAE: £11,779.68 \| RMSE: £21,785.21 \| $R^2$: 0.3280 | ✅ Verified |
-| **AI Assistant** | Sentence Transformers + FAISS | 384-Dim Vector Match Semantic QA | ✅ Verified |
-
----
-
-## 🎓 Final Year Major Project Highlights
-- **Production Architecture**: Decoupled utilities (`utils/`), cached pipeline models (`models/`), and modular Streamlit UI.
-- **Enterprise-Ready Reports**: Instant CSV data exports for business stakeholders.
-- **10 Executed Jupyter Notebooks**: Complete step-by-step code learning with saved outputs in `notebooks/`.
-- **GitHub Repository**: [https://github.com/jitendarendla/AI_Retail_Intelligence](https://github.com/jitendarendla/AI_Retail_Intelligence.git)
+1. Push to GitHub and open [https://dashboard.render.com](https://dashboard.render.com).
+2. Click **New +** → **Blueprint** and connect this repository (`main` branch).
+3. Render automatically provisions the **PostgreSQL database (`retail-ai-db`)** and **Web Service (`retail-intelligence-platform`)** defined in `render.yaml`.
+4. Once live, add your `https://<your-app>.onrender.com` URL to **Authorized JavaScript origins** and **Authorized redirect URIs** in Google Cloud Console if using Google Sign-In.
