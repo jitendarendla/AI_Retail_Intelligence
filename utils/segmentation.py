@@ -49,75 +49,100 @@ RFM_DATA_PATH = os.path.join("data", "processed", "rfm_data.csv")
 
 def calculate_rfm(df: pd.DataFrame) -> pd.DataFrame:
     """Calculate Recency, Frequency, and Monetary metrics for each customer."""
+    if df is None or df.empty or 'CustomerID' not in df.columns:
+        return pd.DataFrame(columns=['CustomerID', 'Recency', 'Frequency', 'Monetary'])
+
     df_clean = df.dropna(subset=['CustomerID']).copy()
-    
+    if df_clean.empty:
+        return pd.DataFrame(columns=['CustomerID', 'Recency', 'Frequency', 'Monetary'])
+
+    # Ensure InvoiceDate is datetime
+    df_clean['InvoiceDate'] = pd.to_datetime(df_clean['InvoiceDate'], errors='coerce')
+    df_clean = df_clean.dropna(subset=['InvoiceDate'])
+    if df_clean.empty:
+        return pd.DataFrame(columns=['CustomerID', 'Recency', 'Frequency', 'Monetary'])
+
     # Snapshot date for recency calculation (1 day after max date)
     snapshot_date = df_clean['InvoiceDate'].max() + pd.Timedelta(days=1)
-    
+
     rfm = df_clean.groupby('CustomerID').agg({
         'InvoiceDate': lambda x: (snapshot_date - x.max()).days,  # Recency
         'InvoiceNo': 'nunique',                                  # Frequency
         'TotalPrice': 'sum'                                      # Monetary
     }).reset_index()
-    
+
     rfm.columns = ['CustomerID', 'Recency', 'Frequency', 'Monetary']
-    
-    # Clean any non-positive monetary values if any
-    rfm = rfm[rfm['Monetary'] > 0].reset_index(drop=True)
-    return rfm
+
+    # Clean any non-positive monetary values if positive ones exist
+    pos_rfm = rfm[rfm['Monetary'] > 0].reset_index(drop=True)
+    return pos_rfm if not pos_rfm.empty else rfm.reset_index(drop=True)
 
 
-def train_customer_segmentation(df: pd.DataFrame, n_clusters: int = 4) -> pd.DataFrame:
+def train_customer_segmentation(df: pd.DataFrame, n_clusters: int = 4, save_artifacts: bool = True) -> pd.DataFrame:
     """
     Train KMeans model on normalized RFM values.
     Map clusters automatically to customer segments:
     VIP Customers, Loyal Customers, Regular Customers, At Risk Customers.
-    Save trained model and scaler.
+    Handles small or sparse datasets gracefully.
     """
     rfm = calculate_rfm(df)
-    
-    # Handle skewed distribution with log transformation + scaling
-    rfm_log = np.log1p(rfm[['Recency', 'Frequency', 'Monetary']])
-    
-    scaler = StandardScaler()
-    rfm_scaled = scaler.fit_transform(rfm_log)
-    
-    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-    rfm['Cluster'] = kmeans.fit_predict(rfm_scaled)
-    
-    # Calculate average RFM per cluster to map human-readable labels
-    cluster_means = rfm.groupby('Cluster').agg({
-        'Recency': 'mean',
-        'Frequency': 'mean',
-        'Monetary': 'mean'
-    })
-    
-    # Score clusters based on high Monetary + Frequency, low Recency
-    # Score = Monetary_mean + Frequency_mean - Recency_mean (normalized)
-    scores = (
-        (cluster_means['Monetary'] / cluster_means['Monetary'].max()) +
-        (cluster_means['Frequency'] / cluster_means['Frequency'].max()) -
-        (cluster_means['Recency'] / cluster_means['Recency'].max())
-    )
-    
-    sorted_clusters = scores.sort_values(ascending=False).index.tolist()
-    
-    label_map = {}
+    if rfm.empty:
+        return pd.DataFrame(columns=['CustomerID', 'Recency', 'Frequency', 'Monetary', 'Cluster', 'Segment'])
+
+    rfm_features = rfm[['Recency', 'Frequency', 'Monetary']].astype(float).clip(lower=0.0)
+    rfm_log = np.log1p(rfm_features)
+    n_unique_pts = len(rfm_log.drop_duplicates())
+    effective_clusters = min(n_clusters, len(rfm), max(1, n_unique_pts))
+
     segment_names = ["VIP Customers", "Loyal Customers", "Regular Customers", "At Risk Customers"]
-    for i, cluster_id in enumerate(sorted_clusters):
-        label_map[cluster_id] = segment_names[min(i, len(segment_names)-1)]
-        
-    rfm['Segment'] = rfm['Cluster'].map(label_map)
-    
-    # Save models
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    joblib.dump(kmeans, KMEANS_PATH)
-    joblib.dump(scaler, SCALER_PATH)
-    
-    # Save RFM processed data
-    os.makedirs(os.path.dirname(RFM_DATA_PATH), exist_ok=True)
-    rfm.to_csv(RFM_DATA_PATH, index=False)
-    
+
+    if effective_clusters <= 1:
+        rfm['Cluster'] = 0
+        rfm['Segment'] = "VIP Customers"
+    else:
+        try:
+            scaler = StandardScaler()
+            rfm_scaled = scaler.fit_transform(rfm_log)
+            kmeans = KMeans(n_clusters=effective_clusters, random_state=42, n_init=10)
+            rfm['Cluster'] = kmeans.fit_predict(rfm_scaled)
+
+            cluster_means = rfm.groupby('Cluster').agg({
+                'Recency': 'mean',
+                'Frequency': 'mean',
+                'Monetary': 'mean'
+            })
+
+            mon_max = max(float(cluster_means['Monetary'].max()), 1e-6)
+            freq_max = max(float(cluster_means['Frequency'].max()), 1e-6)
+            rec_max = max(float(cluster_means['Recency'].max()), 1e-6)
+
+            scores = (
+                (cluster_means['Monetary'] / mon_max) +
+                (cluster_means['Frequency'] / freq_max) -
+                (cluster_means['Recency'] / rec_max)
+            )
+            sorted_clusters = scores.sort_values(ascending=False).index.tolist()
+            label_map = {
+                cluster_id: segment_names[min(i, len(segment_names) - 1)]
+                for i, cluster_id in enumerate(sorted_clusters)
+            }
+            rfm['Segment'] = rfm['Cluster'].map(label_map)
+
+            if save_artifacts:
+                os.makedirs(MODEL_DIR, exist_ok=True)
+                joblib.dump(kmeans, KMEANS_PATH)
+                joblib.dump(scaler, SCALER_PATH)
+        except Exception as exc:
+            print(f"RFM clustering fallback note: {exc}")
+            # Quantile rank fallback when data variance is near zero
+            ranks = rfm['Monetary'].rank(method='first', pct=True)
+            rfm['Cluster'] = pd.cut(ranks, bins=[-0.01, 0.25, 0.5, 0.75, 1.01], labels=[3, 2, 1, 0]).astype(int)
+            rfm['Segment'] = rfm['Cluster'].map({i: segment_names[i] for i in range(4)})
+
+    if save_artifacts:
+        os.makedirs(os.path.dirname(RFM_DATA_PATH), exist_ok=True)
+        rfm.to_csv(RFM_DATA_PATH, index=False)
+
     return rfm
 
 

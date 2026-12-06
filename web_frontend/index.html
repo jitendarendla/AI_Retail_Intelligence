@@ -634,11 +634,11 @@
                 <div id="tab-upload" class="tab-content">
                     <div class="chart-card" style="margin-bottom:20px;">
                         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                            <h3 style="margin:0;"><i data-lucide="upload-cloud" style="width:16px; height:16px;"></i> Upload Retail Dataset</h3>
-                            <span class="pill pill-indigo">CSV / XLSX / XLS</span>
+                            <h3 style="margin:0;"><i data-lucide="upload-cloud" style="width:16px; height:16px;"></i> Upload Any Dataset</h3>
+                            <span class="pill pill-indigo">CSV / TSV / XLSX / XLS</span>
                         </div>
                         <p style="color:var(--text-secondary); font-size:0.875rem; margin-bottom:20px; line-height:1.5;">
-                            Upload your transaction export to run automated data cleaning, RFM customer segmentation, market basket association mining, LSTM & ANN neural revenue forecasting, and AI assistant indexing.
+                            Upload any sales, e-commerce, POS, or tabular dataset to run automatic column detection, data cleaning, RFM segmentation, association rule mining, LSTM & ANN revenue forecasting, and AI assistant indexing.
                         </p>
 
                         <div id="uploadDropzone" class="dropzone" style="padding:48px 24px;">
@@ -647,12 +647,12 @@
                                 Drag and drop your dataset file here
                             </p>
                             <p style="font-size:0.8125rem; color:var(--text-secondary); margin-bottom:16px;">
-                                Supports .csv, .xlsx, and .xls files
+                                Supports .csv, .tsv, .xlsx, and .xls files with automatic column detection
                             </p>
                             <button type="button" id="btnBrowseUploadFile" class="btn-primary" style="padding:9px 20px;">
                                 Choose File
                             </button>
-                            <input type="file" id="fileInput" accept=".csv, .xlsx, .xls" style="display:none;">
+                            <input type="file" id="fileInput" accept=".csv, .tsv, .txt, .xlsx, .xls" style="display:none;">
                         </div>
 
                         <div id="uploadStatus" style="display:none; margin-top:18px; padding:16px; border-radius:var(--radius-md); background:#141414; border:1px solid var(--border-medium); text-align:center; font-size:0.875rem;"></div>
@@ -660,9 +660,9 @@
 
                     <div class="grid-2">
                         <div class="chart-card">
-                            <h3><i data-lucide="list-checks" style="width:16px; height:16px;"></i> Expected Transaction Columns</h3>
+                            <h3><i data-lucide="list-checks" style="width:16px; height:16px;"></i> Automatic Schema Detection</h3>
                             <p style="color:var(--text-secondary); font-size:0.8125rem; line-height:1.6;">
-                                Standard retail columns such as <strong>InvoiceNo</strong>, <strong>StockCode</strong>, <strong>Description</strong>, <strong>Quantity</strong>, <strong>InvoiceDate</strong>, <strong>UnitPrice</strong>, and <strong>CustomerID</strong> are processed automatically.
+                                Works with any column layout: Shopify, Amazon, Superstore, POS exports, or simple tables (e.g., <strong>Date</strong>, <strong>Product/Item</strong>, <strong>Sales/Revenue/Amount</strong>, <strong>Customer</strong>, <strong>Country/Region</strong>). Missing dimensions are handled automatically.
                             </p>
                         </div>
                         <div class="chart-card">

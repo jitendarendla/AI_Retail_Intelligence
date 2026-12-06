@@ -203,6 +203,8 @@ def init_db():
         cursor.execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col_name} {col_def};")
 
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_datasets_user_id ON datasets(user_id);")
+    cursor.execute("ALTER TABLE dataset_artifacts ADD COLUMN IF NOT EXISTS raw_blob BYTEA;")
+    cursor.execute("ALTER TABLE dataset_artifacts ADD COLUMN IF NOT EXISTS raw_filename VARCHAR(255);")
 
     cursor.close()
     conn.close()
@@ -596,17 +598,25 @@ def save_dataset_record(metadata: Dict[str, Any], artifacts: Dict[str, str], set
         bool(metadata.get("is_default")), set_active
     ))
 
+    raw_blob = artifacts.get("raw_blob")
+    raw_filename = artifacts.get("raw_filename")
+    if raw_blob is not None:
+        raw_blob = psycopg2.Binary(raw_blob)
+
     cursor.execute("""
-        INSERT INTO dataset_artifacts (dataset_id, cleaned_path, rfm_path, rules_path, daily_path)
-        VALUES (%s, %s, %s, %s, %s)
+        INSERT INTO dataset_artifacts (dataset_id, cleaned_path, rfm_path, rules_path, daily_path, raw_blob, raw_filename)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (dataset_id) DO UPDATE SET
             cleaned_path = EXCLUDED.cleaned_path,
             rfm_path = EXCLUDED.rfm_path,
             rules_path = EXCLUDED.rules_path,
-            daily_path = EXCLUDED.daily_path;
+            daily_path = EXCLUDED.daily_path,
+            raw_blob = COALESCE(EXCLUDED.raw_blob, dataset_artifacts.raw_blob),
+            raw_filename = COALESCE(EXCLUDED.raw_filename, dataset_artifacts.raw_filename);
     """, (
         d_id, artifacts["cleaned_path"], artifacts.get("rfm_path"),
-        artifacts.get("rules_path"), artifacts.get("daily_path")
+        artifacts.get("rules_path"), artifacts.get("daily_path"),
+        raw_blob, raw_filename
     ))
 
     cursor.close()

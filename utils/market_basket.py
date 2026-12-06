@@ -8,49 +8,67 @@ import plotly.graph_objects as go
 RULES_PATH = os.path.join("data", "processed", "association_rules.csv")
 
 
-def generate_market_basket_rules(df: pd.DataFrame, min_support: float = 0.01, min_threshold: float = 0.2) -> pd.DataFrame:
+EMPTY_RULES_COLS = ['antecedents', 'consequents', 'support', 'confidence', 'lift']
+
+
+def generate_market_basket_rules(df: pd.DataFrame, min_support: float = 0.01, min_threshold: float = 0.2, save_artifacts: bool = True) -> pd.DataFrame:
     """
     Generate transaction basket matrix, run FP-Growth / Apriori algorithm,
-    calculate association rules (Support, Confidence, Lift) and cache rules.
+    calculate association rules (Support, Confidence, Lift) and optionally cache rules.
+    Returns an empty schema-valid DataFrame cleanly if dataset has no multi-item baskets.
     """
-    # Create basket matrix (InvoiceNo vs Description)
-    print("Building transaction basket matrix...")
-    # Filter top 1000 items to keep computation fast and memory efficient
-    top_items = df['Description'].value_counts().head(1200).index
-    df_filtered = df[df['Description'].isin(top_items)]
-    
+    if df is None or df.empty or 'InvoiceNo' not in df.columns or 'Description' not in df.columns:
+        return pd.DataFrame(columns=EMPTY_RULES_COLS)
+
+    # Only orders containing >= 2 distinct products can form association rules
+    items_per_order = df.groupby('InvoiceNo')['Description'].nunique()
+    multi_item_orders = items_per_order[items_per_order >= 2].index
+    if len(multi_item_orders) < 2:
+        return pd.DataFrame(columns=EMPTY_RULES_COLS)
+
+    df_multi = df[df['InvoiceNo'].isin(multi_item_orders)]
+    top_items = df_multi['Description'].value_counts().head(800).index
+    df_filtered = df_multi[df_multi['Description'].isin(top_items)]
+
+    if df_filtered.empty:
+        return pd.DataFrame(columns=EMPTY_RULES_COLS)
+
     basket = (df_filtered.groupby(['InvoiceNo', 'Description'])['Quantity']
-              .sum().unstack().reset_index().fillna(0)
-              .set_index('InvoiceNo'))
-    
-    # One-hot encode for mlxtend (True/False or 1/0)
+              .sum().unstack().fillna(0))
     basket_sets = (basket > 0)
-    
-    print(f"Running FP-Growth with min_support={min_support}...")
+
+    frequent_itemsets = pd.DataFrame()
+    for sup in (min_support, 0.005, 0.002):
+        try:
+            frequent_itemsets = fpgrowth(basket_sets, min_support=sup, use_colnames=True)
+        except Exception:
+            try:
+                frequent_itemsets = apriori(basket_sets, min_support=sup, use_colnames=True)
+            except Exception:
+                frequent_itemsets = pd.DataFrame()
+        if not frequent_itemsets.empty and (frequent_itemsets['itemsets'].apply(len) >= 2).any():
+            break
+
+    if frequent_itemsets.empty or not (frequent_itemsets['itemsets'].apply(len) >= 2).any():
+        return pd.DataFrame(columns=EMPTY_RULES_COLS)
+
     try:
-        frequent_itemsets = fpgrowth(basket_sets, min_support=min_support, use_colnames=True)
-    except Exception as e:
-        print(f"Fallback to Apriori: {e}")
-        frequent_itemsets = apriori(basket_sets, min_support=min_support, use_colnames=True)
-        
-    if frequent_itemsets.empty:
-        print("Warning: No frequent itemsets found with min_support. Lowering threshold...")
-        frequent_itemsets = fpgrowth(basket_sets, min_support=0.005, use_colnames=True)
-        
-    print("Generating Association Rules...")
-    rules = association_rules(frequent_itemsets, metric="lift", min_threshold=min_threshold)
+        rules = association_rules(frequent_itemsets, metric="lift", min_threshold=min_threshold)
+    except Exception:
+        return pd.DataFrame(columns=EMPTY_RULES_COLS)
+
+    if rules is None or rules.empty:
+        return pd.DataFrame(columns=EMPTY_RULES_COLS)
+
     rules = rules.sort_values('lift', ascending=False).reset_index(drop=True)
-    
-    # Save rules
-    os.makedirs(os.path.dirname(RULES_PATH), exist_ok=True)
-    
-    # Convert frozen sets to strings for storage & display
     rules_to_save = rules.copy()
     rules_to_save['antecedents'] = rules_to_save['antecedents'].apply(lambda x: ', '.join(list(x)))
     rules_to_save['consequents'] = rules_to_save['consequents'].apply(lambda x: ', '.join(list(x)))
-    rules_to_save.to_csv(RULES_PATH, index=False)
-    
-    print(f"Generated {len(rules)} association rules.")
+
+    if save_artifacts:
+        os.makedirs(os.path.dirname(RULES_PATH), exist_ok=True)
+        rules_to_save.to_csv(RULES_PATH, index=False)
+
     return rules_to_save
 
 

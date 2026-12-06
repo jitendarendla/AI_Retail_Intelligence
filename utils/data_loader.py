@@ -53,6 +53,13 @@ def get_dataset_summary(df: pd.DataFrame) -> dict:
         "unique_products": int(df['StockCode'].nunique()) if 'StockCode' in df.columns else 0,
         "unique_countries": int(df['Country'].nunique()) if 'Country' in df.columns else 0,
         "unique_invoices": int(df['InvoiceNo'].nunique()) if 'InvoiceNo' in df.columns else 0,
+        "unique_counts": {
+            "Description": int(df['Description'].nunique()) if 'Description' in df.columns else 0,
+            "CustomerID": int(cust_series.nunique()),
+            "StockCode": int(df['StockCode'].nunique()) if 'StockCode' in df.columns else 0,
+            "InvoiceNo": int(df['InvoiceNo'].nunique()) if 'InvoiceNo' in df.columns else 0,
+            "Country": int(df['Country'].nunique()) if 'Country' in df.columns else 0,
+        },
         "statistical_summary": df.describe(include='all').astype(str).to_dict()
     }
     return summary

@@ -24,6 +24,7 @@ from utils.segmentation import calculate_rfm, train_customer_segmentation, load_
 from utils.market_basket import load_association_rules, recommend_products, generate_market_basket_rules
 from utils.sales_prediction import prepare_daily_sales, train_sales_forecaster, forecast_future_sales
 from utils.rag_assistant import RAGAssistant
+from utils.schema_adapter import read_uploaded_dataframe, adapt_dataframe
 import database
 
 app = FastAPI(
@@ -91,52 +92,9 @@ def get_optional_user(request: Request, token: Optional[str] = Query(None)) -> O
 GOOGLE_CLIENT_ID = (os.getenv("GOOGLE_CLIENT_ID") or "815551152014-sfm7lgsvisfua5o1f2fh26o4r4d3kd0p.apps.googleusercontent.com").strip()
 
 def clean_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
-    """Real-time data cleaning pipeline for custom uploaded datasets."""
-    df_clean = raw_df.copy()
-    
-    col_map = {
-        'Invoice': 'InvoiceNo', 'Invoice Number': 'InvoiceNo',
-        'Stock Code': 'StockCode', 'Product Code': 'StockCode',
-        'Product': 'Description', 'Item': 'Description', 'Item Description': 'Description',
-        'Qty': 'Quantity', 'Quantities': 'Quantity',
-        'Date': 'InvoiceDate', 'Invoice Date': 'InvoiceDate', 'TransactionDate': 'InvoiceDate',
-        'Price': 'UnitPrice', 'Unit Price': 'UnitPrice', 'Rate': 'UnitPrice',
-        'Customer': 'CustomerID', 'Customer ID': 'CustomerID', 'User ID': 'CustomerID'
-    }
-    df_clean = df_clean.rename(columns=col_map)
-    
-    req_cols = ['InvoiceNo', 'StockCode', 'Description', 'Quantity', 'InvoiceDate', 'UnitPrice', 'CustomerID', 'Country']
-    for c in req_cols:
-        if c not in df_clean.columns:
-            if c == 'Country':
-                df_clean['Country'] = 'United Kingdom'
-            elif c == 'UnitPrice':
-                df_clean['UnitPrice'] = 1.0
-            else:
-                raise HTTPException(status_code=400, detail=f"Missing required column '{c}' in uploaded dataset.")
-                
-    df_clean = df_clean.drop_duplicates()
-    df_clean = df_clean.dropna(subset=['CustomerID'])
-    df_clean['CustomerID'] = df_clean['CustomerID'].astype(float).astype(int).astype(str)
-    
-    df_clean['InvoiceNo'] = df_clean['InvoiceNo'].astype(str)
-    df_clean = df_clean[~df_clean['InvoiceNo'].str.startswith('C')]
-    
-    df_clean['Quantity'] = pd.to_numeric(df_clean['Quantity'], errors='coerce')
-    df_clean['UnitPrice'] = pd.to_numeric(df_clean['UnitPrice'], errors='coerce')
-    df_clean = df_clean[(df_clean['Quantity'] > 0) & (df_clean['UnitPrice'] > 0)]
-    
-    df_clean['InvoiceDate'] = pd.to_datetime(df_clean['InvoiceDate'], errors='coerce')
-    df_clean.dropna(subset=['InvoiceDate'], inplace=True)
-    
-    df_clean['TotalPrice'] = (df_clean['Quantity'] * df_clean['UnitPrice']).round(2)
-    df_clean['Year'] = df_clean['InvoiceDate'].dt.year
-    df_clean['Month'] = df_clean['InvoiceDate'].dt.month
-    df_clean['Day'] = df_clean['InvoiceDate'].dt.day
-    df_clean['Weekday'] = df_clean['InvoiceDate'].dt.day_name()
-    df_clean['Hour'] = df_clean['InvoiceDate'].dt.hour
-    
-    return df_clean.reset_index(drop=True)
+    """Universal adaptive cleaning & schema mapping pipeline for any uploaded dataset."""
+    cleaned_df, _ = adapt_dataframe(raw_df)
+    return cleaned_df
 
 
 def init_default_dataset():
@@ -177,7 +135,7 @@ def load_dataset_from_storage(dataset_id: str, user_id: int) -> Optional[dict]:
     conn = database.get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT d.*, a.cleaned_path, a.rfm_path, a.rules_path, a.daily_path
+        SELECT d.*, a.cleaned_path, a.rfm_path, a.rules_path, a.daily_path, a.raw_blob, a.raw_filename
         FROM datasets d
         LEFT JOIN dataset_artifacts a ON d.dataset_id = a.dataset_id
         WHERE d.dataset_id = %s AND d.user_id = %s;
@@ -211,20 +169,47 @@ def load_dataset_from_storage(dataset_id: str, user_id: int) -> Optional[dict]:
             df['InvoiceDate'] = pd.to_datetime(df['InvoiceDate'])
     elif bool(row["is_default"]):
         df = get_cleaned_data()
+    elif row.get("raw_blob"):
+        # Rehydrate dataset cleanly after ephemeral filesystem reset (e.g. Render restart)
+        blob_bytes = bytes(row["raw_blob"])
+        raw_df = read_uploaded_dataframe(row.get("raw_filename") or row["filename"], blob_bytes)
+        df, _ = adapt_dataframe(raw_df)
+        rfm = train_customer_segmentation(df, save_artifacts=False)
+        try:
+            rules = generate_market_basket_rules(df, save_artifacts=False)
+        except Exception:
+            rules = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
+        daily = prepare_daily_sales(df)
+        entry = {
+            "metadata": meta,
+            "df": df,
+            "rfm": rfm,
+            "rules": rules,
+            "daily": daily
+        }
+        DATA_CACHE["datasets_registry"][dataset_id] = entry
+        return entry
     else:
         return None
 
     rfm_path = row["rfm_path"]
     if rfm_path and os.path.exists(rfm_path):
         rfm = pd.read_csv(rfm_path)
-    else:
+    elif bool(row["is_default"]):
         rfm = load_rfm_data(df)
+    else:
+        rfm = train_customer_segmentation(df, save_artifacts=False)
 
     rules_path = row["rules_path"]
     if rules_path and os.path.exists(rules_path):
         rules = pd.read_csv(rules_path)
-    else:
+    elif bool(row["is_default"]):
         rules = load_association_rules(df)
+    else:
+        try:
+            rules = generate_market_basket_rules(df, save_artifacts=False)
+        except Exception:
+            rules = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
 
     daily_path = row["daily_path"]
     if daily_path and os.path.exists(daily_path):
@@ -530,7 +515,8 @@ def api_select_dataset(dataset_id: str, current_user: dict = Depends(get_current
             active_data["df"],
             active_data.get("rules"),
             active_data.get("rfm"),
-            dataset_name=meta.get("filename", "Active Dataset")
+            dataset_name=meta.get("filename", "Active Dataset"),
+            save_to_disk=False
         )
     except Exception as ex:
         print(f"RAG rebuild warning on dataset switch: {ex}")
@@ -563,31 +549,32 @@ def api_delete_dataset(dataset_id: str, current_user: dict = Depends(get_current
 @app.post("/api/upload")
 async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     user_id = current_user["user_id"]
-    filename = file.filename
+    filename = file.filename or "dataset.csv"
     contents = await file.read()
 
     try:
-        if filename.lower().endswith(".csv"):
-            raw_df = pd.read_csv(io.BytesIO(contents))
-        elif filename.lower().endswith(".xlsx") or filename.lower().endswith(".xls"):
-            raw_df = pd.read_excel(io.BytesIO(contents))
-        else:
-            raise HTTPException(status_code=400, detail="Unsupported file format. Please upload a .csv or .xlsx file.")
+        try:
+            raw_df = read_uploaded_dataframe(filename, contents)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
 
         print(f"📥 Processing uploaded dataset for user {user_id}: {filename} ({len(raw_df):,} raw rows)...")
 
-        # 1. Clean Data
-        cleaned_df = clean_dataframe(raw_df)
-
-        # 2. RFM Segmentation
-        rfm_df = train_customer_segmentation(cleaned_df)
-
-        # 3. Market Basket Rules
+        # 1. Universal Schema Mapping & Cleaning
         try:
-            rules_df = generate_market_basket_rules(cleaned_df)
+            cleaned_df, schema_mapping = adapt_dataframe(raw_df)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+
+        # 2. RFM Segmentation (isolated from global disk artifacts)
+        rfm_df = train_customer_segmentation(cleaned_df, save_artifacts=False)
+
+        # 3. Market Basket Rules (returns empty rules cleanly if single-item orders)
+        try:
+            rules_df = generate_market_basket_rules(cleaned_df, save_artifacts=False)
         except Exception as ex:
             print(f"Warning mining rules: {ex}")
-            rules_df = load_association_rules(cleaned_df)
+            rules_df = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
 
         # 4. Daily Sales
         daily_df = prepare_daily_sales(cleaned_df)
@@ -597,7 +584,8 @@ async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = 
         ds_dir = os.path.join(ARCHIVE_DIR, dataset_id)
         os.makedirs(ds_dir, exist_ok=True)
 
-        raw_path = os.path.join(ds_dir, f"raw_{filename}")
+        safe_name = os.path.basename(filename)
+        raw_path = os.path.join(ds_dir, f"raw_{safe_name}")
         cleaned_path = os.path.join(ds_dir, "cleaned.csv")
         rfm_path = os.path.join(ds_dir, "rfm.csv")
         rules_path = os.path.join(ds_dir, "rules.csv")
@@ -615,7 +603,7 @@ async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = 
         metadata = {
             "dataset_id": dataset_id,
             "user_id": user_id,
-            "filename": filename,
+            "filename": safe_name,
             "file_path": raw_path,
             "upload_time": upload_time,
             "raw_rows": len(raw_df),
@@ -624,16 +612,19 @@ async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = 
             "total_customers": int(cleaned_df['CustomerID'].nunique()),
             "total_products": int(cleaned_df['Description'].nunique()),
             "mined_rules": len(rules_df),
+            "schema_mapping": schema_mapping,
             "is_default": False,
             "is_active": True
         }
 
-        # 6. Save in PostgreSQL Database scoped to user_id
+        # 6. Save in PostgreSQL Database scoped to user_id (persist raw bytes up to 15 MB for container restarts)
         database.save_dataset_record(metadata, {
             "cleaned_path": cleaned_path,
             "rfm_path": rfm_path,
             "rules_path": rules_path,
-            "daily_path": daily_path
+            "daily_path": daily_path,
+            "raw_blob": contents if len(contents) <= 15 * 1024 * 1024 else None,
+            "raw_filename": safe_name
         }, set_active=True)
 
         # 7. Update In-Memory Cache
@@ -652,7 +643,8 @@ async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = 
                 cleaned_df,
                 rules_df,
                 rfm_df,
-                dataset_name=metadata.get("filename", "Active Dataset")
+                dataset_name=metadata.get("filename", "Active Dataset"),
+                save_to_disk=False
             )
         except Exception as ex:
             print(f"RAG rebuild warning on upload: {ex}")
@@ -834,7 +826,9 @@ def api_top_customers(country: Optional[str] = Query(None), top_n: int = 10, cur
     df_filtered = filter_data(df, countries=countries_list)
 
     top_cust = df_filtered.groupby('CustomerID')['TotalPrice'].sum().reset_index()
-    top_cust['CustomerID'] = "ID " + top_cust['CustomerID'].astype(str)
+    top_cust['CustomerID'] = top_cust['CustomerID'].astype(str).apply(
+        lambda v: f"ID {v}" if v.isdigit() else v
+    )
     top_cust = top_cust.sort_values('TotalPrice', ascending=False).head(top_n)
     top_cust.columns = ['Customer', 'Revenue']
     top_cust['Revenue'] = top_cust['Revenue'].round(2)
@@ -864,7 +858,7 @@ def api_weekday_hour(current_user: dict = Depends(get_current_user)):
         return {"weekday": [], "hourly": []}
     df = active_data["df"]
 
-    weekday_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Sunday']
+    weekday_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
     df_temp = df.copy()
     weekday_df = df_temp.groupby('Weekday')['TotalPrice'].sum().reindex(weekday_order).dropna().reset_index()
     weekday_df.columns = ['Weekday', 'Revenue']
@@ -1015,7 +1009,7 @@ def api_forecast(days: int = 14, model: str = "lstm", current_user: dict = Depen
     daily_df = active_data["daily"]
 
     try:
-        eval_res = train_sales_forecaster(df, model_type=model_type)
+        eval_res = train_sales_forecaster(df, model_type=model_type, save_artifacts=False)
         future_df = forecast_future_sales(daily_df, days_ahead=days, model_type=model_type)
         metrics = {
             "mae": round(eval_res['mae'], 2),
@@ -1076,7 +1070,8 @@ def api_chat(payload: dict = Body(...), current_user: dict = Depends(get_current
                 active_data["df"],
                 active_data.get("rules"),
                 active_data.get("rfm"),
-                dataset_name=ds_name
+                dataset_name=ds_name,
+                save_to_disk=False
             )
 
         response = assistant.query(query_text)

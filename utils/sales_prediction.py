@@ -104,7 +104,7 @@ def _build_ann_features(daily_df: pd.DataFrame, max_lag: int) -> tuple[pd.DataFr
     return df_feat, feature_cols
 
 
-def _train_ann(daily: pd.DataFrame) -> dict:
+def _train_ann(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
     n_days = len(daily)
     max_lag = 28 if n_days >= 45 else (7 if n_days >= 15 else 1)
     df_feat, feature_cols = _build_ann_features(daily, max_lag=max_lag)
@@ -145,16 +145,17 @@ def _train_ann(daily: pd.DataFrame) -> dict:
     rmse = float(np.sqrt(mean_squared_error(y_actual, preds)))
     r2 = float(r2_score(y_actual, preds))
 
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    torch.save({
-        "model_state": model.state_dict(),
-        "X_mean": X_mean,
-        "X_std": X_std,
-        "y_mean": y_mean,
-        "y_std": y_std,
-        "feature_cols": feature_cols,
-        "max_lag": max_lag,
-    }, ANN_MODEL_PATH)
+    if save_artifacts:
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        torch.save({
+            "model_state": model.state_dict(),
+            "X_mean": X_mean,
+            "X_std": X_std,
+            "y_mean": y_mean,
+            "y_std": y_std,
+            "feature_cols": feature_cols,
+            "max_lag": max_lag,
+        }, ANN_MODEL_PATH)
 
     return {
         "model_type": "ann",
@@ -177,7 +178,7 @@ def _train_ann(daily: pd.DataFrame) -> dict:
     }
 
 
-def _train_lstm(daily: pd.DataFrame) -> dict:
+def _train_lstm(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
     y_raw = daily["TotalPrice"].values.astype(np.float32)
     dow_all = daily["Date"].dt.dayofweek.values
     dow_oh = np.eye(7, dtype=np.float32)[dow_all]
@@ -238,13 +239,14 @@ def _train_lstm(daily: pd.DataFrame) -> dict:
     rmse = float(np.sqrt(mean_squared_error(y_actual, preds)))
     r2 = float(r2_score(y_actual, preds))
 
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    torch.save({
-        "model_state": model.state_dict(),
-        "y_mean": y_mean,
-        "y_std": y_std,
-        "seq_len": seq_len,
-    }, LSTM_MODEL_PATH)
+    if save_artifacts:
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        torch.save({
+            "model_state": model.state_dict(),
+            "y_mean": y_mean,
+            "y_std": y_std,
+            "seq_len": seq_len,
+        }, LSTM_MODEL_PATH)
 
     return {
         "model_type": "lstm",
@@ -264,24 +266,25 @@ def _train_lstm(daily: pd.DataFrame) -> dict:
     }
 
 
-def train_sales_forecaster(df: pd.DataFrame, model_type: str = "lstm") -> dict:
+def train_sales_forecaster(df: pd.DataFrame, model_type: str = "lstm", save_artifacts: bool = True) -> dict:
     """
     Train LSTM or ANN PyTorch neural network on daily sales.
-    Evaluate using MAE, RMSE, R² Score and cache trained weights.
+    Evaluate using MAE, RMSE, R² Score and optionally cache trained weights.
     """
     model_key = (model_type or "lstm").strip().lower()
     if model_key not in ("lstm", "ann"):
         model_key = "lstm"
 
     daily = prepare_daily_sales(df)
-    os.makedirs(os.path.dirname(DAILY_SALES_PATH), exist_ok=True)
-    daily.to_csv(DAILY_SALES_PATH, index=False)
+    if save_artifacts:
+        os.makedirs(os.path.dirname(DAILY_SALES_PATH), exist_ok=True)
+        daily.to_csv(DAILY_SALES_PATH, index=False)
 
     cache_sig = (len(daily), round(float(daily["TotalPrice"].sum()), 2), model_key)
     if cache_sig in _FORECAST_CACHE:
         return _FORECAST_CACHE[cache_sig]
 
-    if len(daily) < 8:
+    if len(daily) < 12:
         avg_val = float(daily["TotalPrice"].mean()) if not daily.empty else 0.0
         res = {
             "model_type": model_key,
@@ -297,7 +300,7 @@ def train_sales_forecaster(df: pd.DataFrame, model_type: str = "lstm") -> dict:
         _FORECAST_CACHE[cache_sig] = res
         return res
 
-    res = _train_ann(daily) if model_key == "ann" else _train_lstm(daily)
+    res = _train_ann(daily, save_artifacts=save_artifacts) if model_key == "ann" else _train_lstm(daily, save_artifacts=save_artifacts)
     _FORECAST_CACHE[cache_sig] = res
     return res
 
@@ -316,7 +319,8 @@ def forecast_future_sales(daily_df: pd.DataFrame, days_ahead: int = 14, model_ty
     cached = _FORECAST_CACHE.get(cache_sig)
     bundle = cached.get("bundle") if cached else None
 
-    if bundle is None:
+    # Only fall back to disk checkpoints if this dataset was not explicitly marked short/unbundled
+    if bundle is None and cached is None:
         if model_key == "ann" and os.path.exists(ANN_MODEL_PATH):
             ckpt = torch.load(ANN_MODEL_PATH, weights_only=False)
             m = SalesANN(input_dim=len(ckpt["feature_cols"]))

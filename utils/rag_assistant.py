@@ -70,6 +70,7 @@ class RAGAssistant:
         rules_df: pd.DataFrame = None,
         rfm_df: pd.DataFrame = None,
         dataset_name: str = "Active Dataset",
+        save_to_disk: bool = False,
     ):
         """Construct human-readable knowledge documents from dataset analytics and bind live tables."""
         self.bind_active_data(df, rules_df, rfm_df, dataset_name=dataset_name)
@@ -164,7 +165,8 @@ class RAGAssistant:
             pass
 
         self.documents = docs
-        self._index_documents()
+        if save_to_disk:
+            self._index_documents()
 
     def _index_documents(self):
         """Index documents into FAISS vector database."""
