@@ -10,7 +10,7 @@ warnings.filterwarnings("ignore")
 import pandas as pd
 import numpy as np
 from typing import Optional, List
-from fastapi import FastAPI, Query, HTTPException, UploadFile, File, Form, Body
+from fastapi import FastAPI, Query, HTTPException, UploadFile, File, Form, Body, Depends, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,12 +23,12 @@ from utils.eda_analytics import calculate_kpis, filter_data
 from utils.segmentation import calculate_rfm, train_customer_segmentation, load_rfm_data
 from utils.market_basket import load_association_rules, recommend_products, generate_market_basket_rules
 from utils.sales_prediction import prepare_daily_sales, train_sales_forecaster, forecast_future_sales
-from utils.rag_assistant import get_rag_assistant
+from utils.rag_assistant import RAGAssistant
 import database
 
 app = FastAPI(
     title="AI Retail Intelligence Platform API",
-    description="Enterprise Multi-Dataset Analysis Platform with SQLite Database, Authentication & Real-Time Uploads",
+    description="Enterprise Multi-Dataset Analysis Platform with PostgreSQL Database, Authentication & Real-Time Uploads",
     version="4.0.0"
 )
 
@@ -45,11 +45,50 @@ ARCHIVE_DIR = os.path.join(os.path.dirname(__file__), "uploads_archive")
 os.makedirs(ARCHIVE_DIR, exist_ok=True)
 
 DATA_CACHE = {
-    "active_id": "default",
     "datasets_registry": {}
 }
 
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "815551152014-sfm7lgsvisfua5o1f2fh26o4r4d3kd0p.apps.googleusercontent.com")
+RAG_ASSISTANTS_BY_DATASET = {}
+
+
+def get_dataset_rag_assistant(dataset_id: str) -> RAGAssistant:
+    """Return an isolated RAGAssistant instance per dataset_id."""
+    if dataset_id not in RAG_ASSISTANTS_BY_DATASET:
+        RAG_ASSISTANTS_BY_DATASET[dataset_id] = RAGAssistant()
+    return RAG_ASSISTANTS_BY_DATASET[dataset_id]
+
+
+def extract_token_from_request(request: Request, token: Optional[str] = None) -> Optional[str]:
+    """Extract session token from Authorization Bearer header or query param."""
+    auth_header = request.headers.get("Authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        bearer = auth_header[7:].strip()
+        if bearer:
+            return bearer
+    if token and token.strip():
+        return token.strip()
+    return None
+
+
+def get_current_user(request: Request, token: Optional[str] = Query(None)) -> dict:
+    """Authenticate API request and return user context."""
+    tok = extract_token_from_request(request, token)
+    if not tok:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    user = database.validate_session_token(tok)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired session.")
+    return user
+
+
+def get_optional_user(request: Request, token: Optional[str] = Query(None)) -> Optional[dict]:
+    """Optionally authenticate request without raising if unauthenticated."""
+    tok = extract_token_from_request(request, token)
+    if not tok:
+        return None
+    return database.validate_session_token(tok)
+
+GOOGLE_CLIENT_ID = (os.getenv("GOOGLE_CLIENT_ID") or "815551152014-sfm7lgsvisfua5o1f2fh26o4r4d3kd0p.apps.googleusercontent.com").strip()
 
 def clean_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
     """Real-time data cleaning pipeline for custom uploaded datasets."""
@@ -111,6 +150,7 @@ def init_default_dataset():
         
         meta = {
             "dataset_id": "default",
+            "user_id": 1,
             "filename": "Online Retail.xlsx (Default)",
             "upload_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "raw_rows": 541909,
@@ -132,25 +172,26 @@ def init_default_dataset():
         }
 
 
-def load_dataset_from_storage(dataset_id: str) -> Optional[dict]:
-    """Load dataset DataFrames from disk storage if registered in SQLite."""
+def load_dataset_from_storage(dataset_id: str, user_id: int) -> Optional[dict]:
+    """Load dataset DataFrames from disk storage scoped to owner user_id."""
     conn = database.get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT d.*, a.cleaned_path, a.rfm_path, a.rules_path, a.daily_path
         FROM datasets d
         LEFT JOIN dataset_artifacts a ON d.dataset_id = a.dataset_id
-        WHERE d.dataset_id = %s;
-    """, (dataset_id,))
+        WHERE d.dataset_id = %s AND d.user_id = %s;
+    """, (dataset_id, user_id))
     row = cursor.fetchone()
     cursor.close()
     conn.close()
-    
+
     if not row:
         return None
-        
+
     meta = {
         "dataset_id": row["dataset_id"],
+        "user_id": row["user_id"],
         "filename": row["filename"],
         "upload_time": row["upload_time"],
         "raw_rows": row["raw_rows"],
@@ -162,27 +203,29 @@ def load_dataset_from_storage(dataset_id: str) -> Optional[dict]:
         "is_default": bool(row["is_default"]),
         "is_active": bool(row["is_active"])
     }
-    
+
     cleaned_path = row["cleaned_path"]
     if cleaned_path and os.path.exists(cleaned_path):
         df = pd.read_csv(cleaned_path)
         if 'InvoiceDate' in df.columns:
             df['InvoiceDate'] = pd.to_datetime(df['InvoiceDate'])
-    else:
+    elif bool(row["is_default"]):
         df = get_cleaned_data()
-        
+    else:
+        return None
+
     rfm_path = row["rfm_path"]
     if rfm_path and os.path.exists(rfm_path):
         rfm = pd.read_csv(rfm_path)
     else:
         rfm = load_rfm_data(df)
-        
+
     rules_path = row["rules_path"]
     if rules_path and os.path.exists(rules_path):
         rules = pd.read_csv(rules_path)
     else:
         rules = load_association_rules(df)
-        
+
     daily_path = row["daily_path"]
     if daily_path and os.path.exists(daily_path):
         daily = pd.read_csv(daily_path)
@@ -190,7 +233,7 @@ def load_dataset_from_storage(dataset_id: str) -> Optional[dict]:
             daily['Date'] = pd.to_datetime(daily['Date'])
     else:
         daily = prepare_daily_sales(df)
-        
+
     entry = {
         "metadata": meta,
         "df": df,
@@ -202,20 +245,23 @@ def load_dataset_from_storage(dataset_id: str) -> Optional[dict]:
     return entry
 
 
-def get_active_data():
-    """Retrieve active dataset from memory cache or SQLite storage."""
-    init_default_dataset()
-    active_row = database.get_active_dataset_record()
-    active_id = active_row["dataset_id"] if active_row else "default"
-    
-    if active_id not in DATA_CACHE["datasets_registry"]:
-        loaded = load_dataset_from_storage(active_id)
-        if not loaded:
-            active_id = "default"
-            database.set_active_dataset_in_db("default")
-            
-    DATA_CACHE["active_id"] = active_id
-    return DATA_CACHE["datasets_registry"][active_id]
+def get_active_data(user_id: int) -> Optional[dict]:
+    """Retrieve active dataset for a specific user from memory cache or PostgreSQL storage."""
+    active_row = database.get_active_dataset_record(user_id)
+    if not active_row:
+        return None
+
+    active_id = active_row["dataset_id"]
+
+    if active_id == "default":
+        init_default_dataset()
+        return DATA_CACHE["datasets_registry"].get("default")
+
+    cached = DATA_CACHE["datasets_registry"].get(active_id)
+    if cached and cached.get("metadata", {}).get("user_id") == user_id:
+        return cached
+
+    return load_dataset_from_storage(active_id, user_id)
 
 
 @app.on_event("startup")
@@ -223,8 +269,7 @@ def startup_event():
     print("🚀 Initializing AI Retail Intelligence Multi-Dataset Backend Server...")
     try:
         database.init_db()
-        init_default_dataset()
-        print("✅ Production SQLite Database & Dataset Registry ready!")
+        print("✅ Production PostgreSQL Database & Per-User Dataset Registry ready!")
     except Exception as e:
         print(f"⚠️ Startup warning: {e}")
 
@@ -446,37 +491,41 @@ def api_change_password(payload: dict = Body(...)):
 # ==========================================
 
 @app.get("/api/datasets")
-def api_list_datasets():
-    init_default_dataset()
-    db_datasets = database.list_datasets_from_db()
-    active_row = database.get_active_dataset_record()
-    active_id = active_row["dataset_id"] if active_row else "default"
-    
+def api_list_datasets(current_user: dict = Depends(get_current_user)):
+    user_id = current_user["user_id"]
+    db_datasets = database.list_datasets_from_db(user_id)
+    active_row = database.get_active_dataset_record(user_id)
+    active_id = active_row["dataset_id"] if active_row else None
+
     return {
+        "has_dataset": bool(db_datasets),
         "active_id": active_id,
         "datasets": db_datasets
     }
 
 
 @app.post("/api/datasets/select/{dataset_id}")
-def api_select_dataset(dataset_id: str):
-    init_default_dataset()
-    meta = database.set_active_dataset_in_db(dataset_id)
+def api_select_dataset(dataset_id: str, current_user: dict = Depends(get_current_user)):
+    user_id = current_user["user_id"]
+    meta = database.set_active_dataset_in_db(dataset_id, user_id)
     if not meta:
-        raise HTTPException(status_code=404, detail="Dataset ID not found in database archive.")
-        
-    DATA_CACHE["active_id"] = dataset_id
-    
+        raise HTTPException(status_code=404, detail="Dataset ID not found in your archive.")
+
     # Load into memory if not present
-    if dataset_id not in DATA_CACHE["datasets_registry"]:
-        load_dataset_from_storage(dataset_id)
-        
-    active_data = DATA_CACHE["datasets_registry"][dataset_id]
-    print(f"🔄 Switched active analysis dataset in SQLite to: {meta['filename']} (ID: {dataset_id})")
-    
+    if dataset_id == "default":
+        init_default_dataset()
+    elif dataset_id not in DATA_CACHE["datasets_registry"]:
+        load_dataset_from_storage(dataset_id, user_id)
+
+    active_data = DATA_CACHE["datasets_registry"].get(dataset_id)
+    if not active_data:
+        raise HTTPException(status_code=404, detail="Dataset files could not be loaded from storage.")
+
+    print(f"🔄 Switched active analysis dataset for user {user_id} to: {meta['filename']} (ID: {dataset_id})")
+
     # Sync RAG Assistant Knowledge Base with selected dataset
     try:
-        assistant = get_rag_assistant()
+        assistant = get_dataset_rag_assistant(dataset_id)
         assistant.build_knowledge_base(
             active_data["df"],
             active_data.get("rules"),
@@ -485,7 +534,7 @@ def api_select_dataset(dataset_id: str):
         )
     except Exception as ex:
         print(f"RAG rebuild warning on dataset switch: {ex}")
-    
+
     return {
         "success": True,
         "active_id": dataset_id,
@@ -494,25 +543,29 @@ def api_select_dataset(dataset_id: str):
 
 
 @app.delete("/api/datasets/{dataset_id}")
-def api_delete_dataset(dataset_id: str):
+def api_delete_dataset(dataset_id: str, current_user: dict = Depends(get_current_user)):
     if dataset_id == "default":
         raise HTTPException(status_code=400, detail="Cannot delete default system dataset.")
-        
-    deleted = database.delete_dataset_from_db(dataset_id)
+
+    user_id = current_user["user_id"]
+    deleted = database.delete_dataset_from_db(dataset_id, user_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Dataset not found.")
-        
+
     if dataset_id in DATA_CACHE["datasets_registry"]:
         del DATA_CACHE["datasets_registry"][dataset_id]
-        
+    if dataset_id in RAG_ASSISTANTS_BY_DATASET:
+        del RAG_ASSISTANTS_BY_DATASET[dataset_id]
+
     return {"success": True, "message": "Dataset permanently removed from database archive."}
 
 
 @app.post("/api/upload")
-async def api_upload_dataset(file: UploadFile = File(...)):
+async def api_upload_dataset(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+    user_id = current_user["user_id"]
     filename = file.filename
     contents = await file.read()
-    
+
     try:
         if filename.lower().endswith(".csv"):
             raw_df = pd.read_csv(io.BytesIO(contents))
@@ -520,47 +573,48 @@ async def api_upload_dataset(file: UploadFile = File(...)):
             raw_df = pd.read_excel(io.BytesIO(contents))
         else:
             raise HTTPException(status_code=400, detail="Unsupported file format. Please upload a .csv or .xlsx file.")
-            
-        print(f"📥 Processing uploaded dataset: {filename} ({len(raw_df):,} raw rows)...")
-        
+
+        print(f"📥 Processing uploaded dataset for user {user_id}: {filename} ({len(raw_df):,} raw rows)...")
+
         # 1. Clean Data
         cleaned_df = clean_dataframe(raw_df)
-        
+
         # 2. RFM Segmentation
         rfm_df = train_customer_segmentation(cleaned_df)
-        
+
         # 3. Market Basket Rules
         try:
             rules_df = generate_market_basket_rules(cleaned_df)
         except Exception as ex:
             print(f"Warning mining rules: {ex}")
             rules_df = load_association_rules(cleaned_df)
-            
+
         # 4. Daily Sales
         daily_df = prepare_daily_sales(cleaned_df)
-        
+
         # 5. Disk Persistence & Storage
         dataset_id = str(uuid.uuid4())[:8]
         ds_dir = os.path.join(ARCHIVE_DIR, dataset_id)
         os.makedirs(ds_dir, exist_ok=True)
-        
+
         raw_path = os.path.join(ds_dir, f"raw_{filename}")
         cleaned_path = os.path.join(ds_dir, "cleaned.csv")
         rfm_path = os.path.join(ds_dir, "rfm.csv")
         rules_path = os.path.join(ds_dir, "rules.csv")
         daily_path = os.path.join(ds_dir, "daily.csv")
-        
+
         with open(raw_path, "wb") as f:
             f.write(contents)
-            
+
         cleaned_df.to_csv(cleaned_path, index=False)
         rfm_df.to_csv(rfm_path, index=False)
         rules_df.to_csv(rules_path, index=False)
         daily_df.to_csv(daily_path, index=False)
-        
+
         upload_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         metadata = {
             "dataset_id": dataset_id,
+            "user_id": user_id,
             "filename": filename,
             "file_path": raw_path,
             "upload_time": upload_time,
@@ -573,15 +627,15 @@ async def api_upload_dataset(file: UploadFile = File(...)):
             "is_default": False,
             "is_active": True
         }
-        
-        # 6. Save in SQLite Database
+
+        # 6. Save in PostgreSQL Database scoped to user_id
         database.save_dataset_record(metadata, {
             "cleaned_path": cleaned_path,
             "rfm_path": rfm_path,
             "rules_path": rules_path,
             "daily_path": daily_path
         }, set_active=True)
-        
+
         # 7. Update In-Memory Cache
         DATA_CACHE["datasets_registry"][dataset_id] = {
             "metadata": metadata,
@@ -590,11 +644,10 @@ async def api_upload_dataset(file: UploadFile = File(...)):
             "rules": rules_df,
             "daily": daily_df
         }
-        DATA_CACHE["active_id"] = dataset_id
-        
-        # 8. Rebuild RAG Vector Store
+
+        # 8. Build Per-Dataset RAG Knowledge Base
         try:
-            assistant = get_rag_assistant()
+            assistant = get_dataset_rag_assistant(dataset_id)
             assistant.build_knowledge_base(
                 cleaned_df,
                 rules_df,
@@ -603,7 +656,7 @@ async def api_upload_dataset(file: UploadFile = File(...)):
             )
         except Exception as ex:
             print(f"RAG rebuild warning on upload: {ex}")
-            
+
         return {
             "success": True,
             "dataset_id": dataset_id,
@@ -620,21 +673,24 @@ async def api_upload_dataset(file: UploadFile = File(...)):
 # ==========================================
 
 @app.get("/api/health")
-def api_health():
-    db_stats = database.get_db_statistics()
+def api_health(current_user: Optional[dict] = Depends(get_optional_user)):
+    uid = current_user["user_id"] if current_user else None
+    db_stats = database.get_db_statistics(user_id=uid)
+    active_row = database.get_active_dataset_record(uid) if uid else None
     return {
         "status": "healthy",
         "service": "AI Retail Intelligence Enterprise Suite",
         "company": "Enterprise Suite",
         "version": "4.0.0",
         "database": db_stats,
-        "active_dataset_id": DATA_CACHE.get("active_id", "default")
+        "active_dataset_id": active_row["dataset_id"] if active_row else None
     }
 
 
 @app.get("/api/db/stats")
-def api_db_stats():
-    return database.get_db_statistics()
+def api_db_stats(current_user: Optional[dict] = Depends(get_optional_user)):
+    uid = current_user["user_id"] if current_user else None
+    return database.get_db_statistics(user_id=uid)
 
 
 # ==========================================
@@ -642,20 +698,34 @@ def api_db_stats():
 # ==========================================
 
 @app.get("/api/summary")
-def api_summary():
-    active_data = get_active_data()
+def api_summary(current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return {
+            "has_dataset": False,
+            "active_dataset": None,
+            "summary": {
+                "num_rows": 0,
+                "num_columns": 0,
+                "duplicate_rows": 0,
+                "unique_counts": {}
+            },
+            "columns": []
+        }
+
     df = active_data["df"]
     summary = get_dataset_summary(df)
     cols = get_column_explanations()
-    
+
     clean_summary = {
         "num_rows": int(summary.get("num_rows", len(df))),
         "num_columns": int(summary.get("num_columns", len(df.columns))),
         "duplicate_rows": int(summary.get("duplicate_rows", 0)),
         "unique_counts": {str(k): int(v) for k, v in summary.get("unique_counts", {}).items()} if hasattr(summary.get("unique_counts"), "items") else {}
     }
-    
+
     return {
+        "has_dataset": True,
         "active_dataset": active_data["metadata"],
         "summary": clean_summary,
         "columns": [{"column": k, "description": v} for k, v in cols.items()]
@@ -663,17 +733,33 @@ def api_summary():
 
 
 @app.get("/api/kpis")
-def api_kpis(country: Optional[str] = Query(None)):
-    active_data = get_active_data()
+def api_kpis(country: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return {
+            "has_dataset": False,
+            "active_dataset": None,
+            "kpis": {
+                "total_revenue": 0.0,
+                "total_orders": 0,
+                "total_customers": 0,
+                "total_products": 0,
+                "avg_order_value": 0.0
+            },
+            "active_records": 0,
+            "countries": ["All"]
+        }
+
     df = active_data["df"]
-    
+
     countries_list = [country] if country and country != "All" else ["All"]
     df_filtered = filter_data(df, countries=countries_list)
     kpis = calculate_kpis(df_filtered)
-    
+
     all_countries = ["All"] + sorted(df['Country'].unique().tolist())
-    
+
     return {
+        "has_dataset": True,
         "active_dataset": active_data["metadata"],
         "kpis": kpis,
         "active_records": len(df_filtered),
@@ -682,101 +768,113 @@ def api_kpis(country: Optional[str] = Query(None)):
 
 
 @app.get("/api/charts/monthly-revenue")
-def api_monthly_revenue(country: Optional[str] = Query(None)):
-    active_data = get_active_data()
+def api_monthly_revenue(country: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return []
     df = active_data["df"]
-    
+
     countries_list = [country] if country and country != "All" else ["All"]
     df_filtered = filter_data(df, countries=countries_list)
-    
+
     df_temp = df_filtered.copy()
     df_temp['YearMonth'] = df_temp['InvoiceDate'].dt.to_period('M').astype(str)
     monthly = df_temp.groupby('YearMonth')['TotalPrice'].sum().reset_index()
     monthly.columns = ['YearMonth', 'Revenue']
     monthly['Revenue'] = monthly['Revenue'].round(2)
-    
+
     return monthly.to_dict(orient="records")
 
 
 @app.get("/api/charts/daily-sales")
-def api_daily_sales(country: Optional[str] = Query(None)):
-    active_data = get_active_data()
+def api_daily_sales(country: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return []
     df = active_data["df"]
-    
+
     countries_list = [country] if country and country != "All" else ["All"]
     df_filtered = filter_data(df, countries=countries_list)
-    
+
     df_temp = df_filtered.copy()
     df_temp['Date'] = df_temp['InvoiceDate'].dt.date.astype(str)
     daily = df_temp.groupby('Date')['TotalPrice'].sum().reset_index()
     daily.columns = ['Date', 'Revenue']
     daily['Revenue'] = daily['Revenue'].round(2)
-    
+
     return daily.to_dict(orient="records")
 
 
 @app.get("/api/charts/top-products")
-def api_top_products(country: Optional[str] = Query(None), top_n: int = 10):
-    active_data = get_active_data()
+def api_top_products(country: Optional[str] = Query(None), top_n: int = 10, current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return []
     df = active_data["df"]
-    
+
     countries_list = [country] if country and country != "All" else ["All"]
     df_filtered = filter_data(df, countries=countries_list)
-    
+
     top_prod = df_filtered.groupby('Description')['TotalPrice'].sum().reset_index()
     top_prod = top_prod.sort_values('TotalPrice', ascending=False).head(top_n)
     top_prod.columns = ['Product', 'Revenue']
     top_prod['Revenue'] = top_prod['Revenue'].round(2)
-    
+
     return top_prod.to_dict(orient="records")
 
 
 @app.get("/api/charts/top-customers")
-def api_top_customers(country: Optional[str] = Query(None), top_n: int = 10):
-    active_data = get_active_data()
+def api_top_customers(country: Optional[str] = Query(None), top_n: int = 10, current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return []
     df = active_data["df"]
-    
+
     countries_list = [country] if country and country != "All" else ["All"]
     df_filtered = filter_data(df, countries=countries_list)
-    
+
     top_cust = df_filtered.groupby('CustomerID')['TotalPrice'].sum().reset_index()
     top_cust['CustomerID'] = "ID " + top_cust['CustomerID'].astype(str)
     top_cust = top_cust.sort_values('TotalPrice', ascending=False).head(top_n)
     top_cust.columns = ['Customer', 'Revenue']
     top_cust['Revenue'] = top_cust['Revenue'].round(2)
-    
+
     return top_cust.to_dict(orient="records")
 
 
 @app.get("/api/charts/country-revenue")
-def api_country_revenue(top_n: int = 10):
-    active_data = get_active_data()
+def api_country_revenue(top_n: int = 10, current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return []
     df = active_data["df"]
-    
+
     country_df = df.groupby('Country')['TotalPrice'].sum().reset_index()
     country_df = country_df.sort_values('TotalPrice', ascending=False).head(top_n)
     country_df.columns = ['Country', 'Revenue']
     country_df['Revenue'] = country_df['Revenue'].round(2)
-    
+
     return country_df.to_dict(orient="records")
 
 
 @app.get("/api/charts/weekday-hour")
-def api_weekday_hour():
-    active_data = get_active_data()
+def api_weekday_hour(current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return {"weekday": [], "hourly": []}
     df = active_data["df"]
-    
+
     weekday_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Sunday']
     df_temp = df.copy()
     weekday_df = df_temp.groupby('Weekday')['TotalPrice'].sum().reindex(weekday_order).dropna().reset_index()
     weekday_df.columns = ['Weekday', 'Revenue']
     weekday_df['Revenue'] = weekday_df['Revenue'].round(2)
-    
+
     hourly_df = df_temp.groupby('Hour')['TotalPrice'].sum().reset_index()
     hourly_df.columns = ['Hour', 'Revenue']
     hourly_df['Hour'] = hourly_df['Hour'].astype(str) + ":00"
     hourly_df['Revenue'] = hourly_df['Revenue'].round(2)
-    
+
     return {
         "weekday": weekday_df.to_dict(orient="records"),
         "hourly": hourly_df.to_dict(orient="records")
@@ -784,10 +882,12 @@ def api_weekday_hour():
 
 
 @app.get("/api/segmentation")
-def api_segmentation():
-    active_data = get_active_data()
+def api_segmentation(current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return {"has_dataset": False, "summary": [], "sample": []}
     rfm_df = active_data["rfm"]
-    
+
     segments_summary = rfm_df.groupby('Segment').agg(
         count=('CustomerID', 'count'),
         total_spend=('Monetary', 'sum'),
@@ -795,29 +895,32 @@ def api_segmentation():
         avg_frequency=('Frequency', 'mean'),
         avg_monetary=('Monetary', 'mean')
     ).reset_index()
-    
+
     segments_summary['total_spend'] = segments_summary['total_spend'].round(2)
     segments_summary['avg_recency'] = segments_summary['avg_recency'].round(1)
     segments_summary['avg_frequency'] = segments_summary['avg_frequency'].round(1)
     segments_summary['avg_monetary'] = segments_summary['avg_monetary'].round(2)
-    
+
     scatter_sample = rfm_df[['CustomerID', 'Recency', 'Frequency', 'Monetary', 'Segment']].head(500).to_dict(orient="records")
-    
+
     return {
+        "has_dataset": True,
         "summary": segments_summary.to_dict(orient="records"),
         "sample": scatter_sample
     }
 
 
 @app.get("/api/segmentation/customer/{customer_id}")
-def api_customer_lookup(customer_id: str):
-    active_data = get_active_data()
+def api_customer_lookup(customer_id: str, current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        raise HTTPException(status_code=404, detail="No active dataset uploaded yet.")
     rfm_df = active_data["rfm"]
-    
+
     cust_res = rfm_df[rfm_df['CustomerID'].astype(str) == customer_id.strip()]
     if cust_res.empty:
         raise HTTPException(status_code=404, detail="Customer ID not found in active dataset.")
-    
+
     row = cust_res.iloc[0].to_dict()
     row['Recency'] = float(row['Recency'])
     row['Frequency'] = float(row['Frequency'])
@@ -826,12 +929,22 @@ def api_customer_lookup(customer_id: str):
 
 
 @app.get("/api/market-basket")
-def api_market_basket(min_lift: float = 1.5, top_n: int = 50):
-    active_data = get_active_data()
+def api_market_basket(min_lift: float = 1.5, top_n: int = 50, current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return {
+            "stats": {
+                "total_rules": 0,
+                "filtered_rules": 0,
+                "max_lift": 0,
+                "max_confidence": 0
+            },
+            "rules": []
+        }
     rules_df = active_data["rules"]
-    
+
     filtered = rules_df[rules_df['lift'] >= min_lift].sort_values('lift', ascending=False).head(top_n) if not rules_df.empty else pd.DataFrame()
-    
+
     if not filtered.empty:
         records = filtered[['antecedents', 'consequents', 'support', 'confidence', 'lift']].copy()
         records['support'] = (records['support'] * 100).round(2)
@@ -840,14 +953,14 @@ def api_market_basket(min_lift: float = 1.5, top_n: int = 50):
         rec_list = records.to_dict(orient="records")
     else:
         rec_list = []
-    
+
     stats = {
         "total_rules": len(rules_df),
         "filtered_rules": len(filtered),
         "max_lift": round(float(rules_df['lift'].max()), 2) if not rules_df.empty else 0,
         "max_confidence": round(float(rules_df['confidence'].max()) * 100, 2) if not rules_df.empty else 0
     }
-    
+
     return {
         "stats": stats,
         "rules": rec_list
@@ -855,18 +968,24 @@ def api_market_basket(min_lift: float = 1.5, top_n: int = 50):
 
 
 @app.get("/api/recommend")
-def api_recommend(product: str, top_n: int = 5):
-    active_data = get_active_data()
+def api_recommend(product: str, top_n: int = 5, current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return {
+            "product": product,
+            "recommendations": [],
+            "is_fallback": False
+        }
     rules_df = active_data["rules"]
     df = active_data["df"]
-    
+
     recs = recommend_products(product, rules_df, top_n=top_n)
-    
+
     is_fallback = False
     if not recs:
         is_fallback = True
         recs = df['Description'].value_counts().head(top_n).index.tolist()
-        
+
     return {
         "product": product,
         "recommendations": recs,
@@ -875,14 +994,26 @@ def api_recommend(product: str, top_n: int = 5):
 
 
 @app.get("/api/forecast")
-def api_forecast(days: int = 14, model: str = "lstm"):
-    active_data = get_active_data()
-    df = active_data["df"]
-    daily_df = active_data["daily"]
+def api_forecast(days: int = 14, model: str = "lstm", current_user: dict = Depends(get_current_user)):
     model_type = (model or "lstm").strip().lower()
     if model_type not in ("lstm", "ann"):
         model_type = "lstm"
-    
+    model_label = "ANN (Multi-Layer Perceptron)" if model_type == "ann" else "LSTM (Recurrent Neural Network)"
+
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return {
+            "has_dataset": False,
+            "model_type": model_type,
+            "model_label": model_label,
+            "metrics": {"mae": 0.0, "rmse": 0.0, "r2": 0.0},
+            "historical": [],
+            "future": []
+        }
+
+    df = active_data["df"]
+    daily_df = active_data["daily"]
+
     try:
         eval_res = train_sales_forecaster(df, model_type=model_type)
         future_df = forecast_future_sales(daily_df, days_ahead=days, model_type=model_type)
@@ -891,7 +1022,7 @@ def api_forecast(days: int = 14, model: str = "lstm"):
             "rmse": round(eval_res['rmse'], 2),
             "r2": round(eval_res['r2'], 4)
         }
-        model_label = eval_res.get("model_label", "LSTM (Recurrent Neural Network)")
+        model_label = eval_res.get("model_label", model_label)
     except Exception as ex:
         print(f"Warning in forecast execution: {ex}")
         eval_res = {'mae': 0.0, 'rmse': 0.0, 'r2': 0.0}
@@ -900,17 +1031,17 @@ def api_forecast(days: int = 14, model: str = "lstm"):
             'Predicted_Sales': [daily_df['TotalPrice'].mean()] * days
         })
         metrics = eval_res
-        model_label = "ANN (Multi-Layer Perceptron)" if model_type == "ann" else "LSTM (Recurrent Neural Network)"
 
     historical = daily_df.tail(60).copy()
     historical['Date'] = historical['Date'].dt.date.astype(str)
     historical['TotalPrice'] = historical['TotalPrice'].round(2)
-    
+
     future = future_df.copy()
     future['Date'] = future['Date'].dt.date.astype(str)
     future['Predicted_Sales'] = future['Predicted_Sales'].round(2)
-    
+
     return {
+        "has_dataset": True,
         "model_type": model_type,
         "model_label": model_label,
         "metrics": metrics,
@@ -920,18 +1051,26 @@ def api_forecast(days: int = 14, model: str = "lstm"):
 
 
 @app.post("/api/chat")
-def api_chat(payload: dict = Body(...)):
+def api_chat(payload: dict = Body(...), current_user: dict = Depends(get_current_user)):
     query_text = payload.get("query", "").strip()
     if not query_text:
         return {"response": "Please enter a question about your dataset."}
-    
+
     try:
-        active_data = get_active_data()
+        active_data = get_active_data(current_user["user_id"])
+        if not active_data:
+            return {
+                "response": "You haven't uploaded a dataset yet. Go to Upload Dataset to add your CSV or Excel file first, then I can analyze it and answer your questions.",
+                "active_dataset": None,
+                "recommendations": []
+            }
+
         active_meta = active_data["metadata"]
+        dataset_id = active_meta.get("dataset_id", "unknown")
         ds_name = active_meta.get("filename", "Active Dataset")
-        assistant = get_rag_assistant()
-        
-        # Ensure RAG Assistant is bound to the current active dataset
+        assistant = get_dataset_rag_assistant(dataset_id)
+
+        # Ensure RAG Assistant is bound to this user's active dataset
         if assistant.df is None or not assistant.documents or assistant.dataset_name != ds_name:
             assistant.build_knowledge_base(
                 active_data["df"],
@@ -939,15 +1078,15 @@ def api_chat(payload: dict = Body(...)):
                 active_data.get("rfm"),
                 dataset_name=ds_name
             )
-            
+
         response = assistant.query(query_text)
-        
+
         # Log interaction into PostgreSQL database
         try:
             is_violation = not assistant.is_domain_question(query_text)
             database.log_chat_query(
-                dataset_id=active_meta.get("dataset_id", "default"),
-                username=payload.get("username", "retail_user"),
+                dataset_id=dataset_id,
+                username=current_user.get("username", "retail_user"),
                 query=query_text,
                 response=response,
                 is_violation=is_violation
@@ -965,19 +1104,21 @@ def api_chat(payload: dict = Body(...)):
 
 
 @app.get("/api/search")
-def api_search(q: str):
-    active_data = get_active_data()
+def api_search(q: str, current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return {"found": False, "query": q}
     df = active_data["df"]
     q_str = q.strip().lower()
-    
+
     matching_prods = [p for p in df['Description'].unique() if q_str in str(p).lower()]
-    
+
     if not matching_prods:
         return {"found": False, "query": q}
-        
+
     top_match = matching_prods[0]
     item_df = df[df['Description'] == top_match]
-    
+
     return {
         "found": True,
         "product": top_match,
@@ -990,8 +1131,10 @@ def api_search(q: str):
 
 
 @app.get("/api/products")
-def api_products():
-    active_data = get_active_data()
+def api_products(current_user: dict = Depends(get_current_user)):
+    active_data = get_active_data(current_user["user_id"])
+    if not active_data:
+        return {"products": []}
     df = active_data["df"]
     prods = sorted(df['Description'].unique().tolist())
     return {"products": prods}
@@ -1024,4 +1167,5 @@ def serve_index():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=False)
+    port = int(os.getenv("PORT", 8000))
+    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=False)

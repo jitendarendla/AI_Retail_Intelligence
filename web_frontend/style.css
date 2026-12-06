@@ -937,6 +937,36 @@ table td,
     flex-direction: column;
 }
 
+.empty-dashboard-banner {
+    background: #0D0D0D;
+    border: 1px dashed #2E2E2E;
+    border-radius: var(--radius-lg);
+    padding: 20px 24px;
+    margin-bottom: 20px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+}
+
+.empty-dashboard-text h3 {
+    margin: 0 0 6px 0;
+    font-size: 1rem;
+    font-weight: 600;
+    color: #FFFFFF;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.empty-dashboard-text p {
+    margin: 0;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    line-height: 1.45;
+}
+
 .chart-card h3 {
     font-size: 0.95rem;
     font-weight: 600;

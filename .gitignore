@@ -4,17 +4,24 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Environments
+# Environments & secrets
 .venv/
 env/
 venv/
 ENV/
+.env
+.env.*
 
-# IDE files
+# IDE & OS files
 .vscode/
 .idea/
 *.swp
 .DS_Store
 
-# Temporary scratch files
+# Temporary & runtime files
 scratch/
+uploads_archive/
+*.log
+
+# Unrelated subprojects / large local weights
+object-detection/

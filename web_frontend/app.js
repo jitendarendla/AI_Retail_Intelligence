@@ -1,6 +1,103 @@
 document.addEventListener('DOMContentLoaded', () => {
-    // Global Chart Instances Cache
+    // Global Chart & Dataset State Cache
     const charts = {};
+    let cachedHistoryDatasets = [];
+    let handlingUnauthorized = false;
+
+    async function authFetch(url, options = {}) {
+        const token = localStorage.getItem('retail_ai_token');
+        const headers = Object.assign({}, options.headers || {});
+        if (token) {
+            headers['Authorization'] = `Bearer ${token}`;
+        }
+
+        const res = await fetch(url, { ...options, headers });
+        if (res.status === 401 && !handlingUnauthorized) {
+            handlingUnauthorized = true;
+            localStorage.removeItem('retail_ai_token');
+            localStorage.removeItem('retail_ai_user');
+            resetDashboardState();
+            showHomePage();
+            const loginModal = document.getElementById('loginModal');
+            if (loginModal) {
+                loginModal.style.display = 'flex';
+                if (typeof renderGoogleButtons === 'function') renderGoogleButtons();
+            }
+            showToast('Please sign in to access your workspace.', 'info');
+            setTimeout(() => { handlingUnauthorized = false; }, 1000);
+        }
+        return res;
+    }
+
+    function resetDashboardState() {
+        Object.keys(charts).forEach((key) => {
+            if (charts[key]) {
+                try { charts[key].destroy(); } catch (e) {}
+                delete charts[key];
+            }
+        });
+
+        const setText = (id, text) => {
+            const el = document.getElementById(id);
+            if (el) el.textContent = text;
+        };
+
+        setText('kpiRevenue', '£0');
+        setText('kpiOrders', '0');
+        setText('kpiCustomers', '0');
+        setText('kpiProducts', '0');
+        setText('kpiAvgOrder', '£0.00');
+
+        setText('rfMAE', '£0');
+        setText('rfRMSE', '£0');
+        setText('rfR2', '0.0000');
+
+        const setPersonaZero = (cntId, spendId, subtitle) => {
+            setText(cntId, '0');
+            const spendEl = document.getElementById(spendId);
+            if (spendEl) spendEl.innerHTML = `Spend: £0<br>${subtitle}`;
+        };
+        setPersonaZero('cntVIP', 'spendVIP', 'High-value repeat accounts');
+        setPersonaZero('cntLoyal', 'spendLoyal', 'Regular repeat purchasing');
+        setPersonaZero('cntRegular', 'spendRegular', 'Baseline purchasing patterns');
+        setPersonaZero('cntRisk', 'spendRisk', 'High recency gap, re-engagement candidate');
+
+        const emptyBanner = document.getElementById('emptyDashboardBanner');
+        if (emptyBanner) emptyBanner.style.display = 'none';
+
+        const auditBody = document.querySelector('#summaryAuditTable tbody');
+        if (auditBody) {
+            auditBody.innerHTML = '<tr><td colspan="2" style="text-align:center; color:var(--text-muted); padding:16px;">No active dataset uploaded yet.</td></tr>';
+        }
+
+        cachedHistoryDatasets = [];
+        const historyBody = document.querySelector('#historyTable tbody');
+        if (historyBody) {
+            historyBody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:24px; color:var(--text-muted);">No datasets uploaded yet.</td></tr>';
+        }
+
+        const chatPill = document.getElementById('floatChatDatasetPill');
+        if (chatPill) chatPill.textContent = 'No Active Dataset';
+
+        const chatHist = document.getElementById('floatChatHistory');
+        if (chatHist) {
+            chatHist.innerHTML = '<div class="chat-msg chat-assistant">Hello. Upload a dataset first, then ask me questions about your revenue trends, customer segments, top items, and market basket rules.</div>';
+        }
+
+        const uploadStatus = document.getElementById('uploadStatus');
+        if (uploadStatus) {
+            uploadStatus.style.display = 'none';
+            uploadStatus.innerHTML = '';
+        }
+
+        // Default back to Dashboard tab for the active session
+        document.querySelectorAll('.sidebar .nav-item').forEach(n => n.classList.remove('active'));
+        const dashNav = document.querySelector('.sidebar .nav-item[data-tab="dashboard"]');
+        if (dashNav) dashNav.classList.add('active');
+        document.querySelectorAll('.tab-content').forEach(tc => tc.classList.remove('active'));
+        const dashTab = document.getElementById('tab-dashboard');
+        if (dashTab) dashTab.classList.add('active');
+    }
 
     // Initialize View Navigation & App
     initViewRouter();
@@ -190,21 +287,24 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function loadUserProfile() {
         const token = localStorage.getItem('retail_ai_token');
-        if (!token) return;
+        if (!token) return false;
         try {
-            const res = await fetch(`/api/profile?token=${encodeURIComponent(token)}`);
-            if (!res.ok) return;
+            const res = await authFetch(`/api/profile?token=${encodeURIComponent(token)}`);
+            if (!res.ok) return false;
             const data = await res.json();
             if (data.success && data.user) {
                 localStorage.setItem('retail_ai_user', JSON.stringify(data.user));
                 applyUserUI(data.user);
+                return true;
             }
         } catch (e) {
             console.warn('Profile fetch notice:', e);
         }
+        return false;
     }
 
-    function showDashboard() {
+    async function showDashboard() {
+        resetDashboardState();
         document.getElementById('homePageSection').style.display = 'none';
         document.getElementById('dashboardSection').style.display = 'block';
 
@@ -216,18 +316,33 @@ document.addEventListener('DOMContentLoaded', () => {
         // Initialize Lucide icons
         if (window.lucide) lucide.createIcons();
 
-        // Load Dashboard & Profile Data
+        // Verify active session before populating user workspace
+        const isAuthed = await loadUserProfile();
+        if (!isAuthed) return;
+
+        // Load User-Scoped Dashboard Data
         loadDashboard();
         loadCatalogProducts();
         loadDatasetHistory();
         loadDbStatistics();
-        loadUserProfile();
     }
 
     // ========================================================
     // 🔐 2. AUTHENTICATION & GOOGLE OAUTH
     // ========================================================
-    const GOOGLE_CLIENT_ID = '815551152014-sfm7lgsvisfua5o1f2fh26o4r4d3kd0p.apps.googleusercontent.com';
+    let GOOGLE_CLIENT_ID = '815551152014-sfm7lgsvisfua5o1f2fh26o4r4d3kd0p.apps.googleusercontent.com';
+
+    async function loadAuthConfig() {
+        try {
+            const res = await fetch('/api/auth/config');
+            if (res.ok) {
+                const cfg = await res.json();
+                if (cfg && cfg.google_client_id) {
+                    GOOGLE_CLIENT_ID = cfg.google_client_id;
+                }
+            }
+        } catch (e) {}
+    }
 
     function initAuth() {
         // Tab Switching in Auth Modal
@@ -271,8 +386,10 @@ document.addEventListener('DOMContentLoaded', () => {
             btnCustomGoogleSignUp.addEventListener('click', triggerGoogleAuthFlow);
         }
 
-        // Initialize Google Identity Services
-        initGoogleAuth();
+        // Initialize Google Identity Services after checking runtime auth config
+        loadAuthConfig().finally(() => {
+            initGoogleAuth();
+        });
 
         // Login Action
         document.getElementById('btnLogin').addEventListener('click', performLogin);
@@ -297,6 +414,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             localStorage.removeItem('retail_ai_token');
             localStorage.removeItem('retail_ai_user');
+            resetDashboardState();
             showToast('Signed out successfully.', 'info');
             showHomePage();
         });
@@ -638,7 +756,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // ========================================================
     async function loadDbStatistics() {
         try {
-            const res = await fetch('/api/db/stats');
+            const res = await authFetch('/api/db/stats');
             if (!res.ok) return;
             const data = await res.json();
 
@@ -703,16 +821,16 @@ document.addEventListener('DOMContentLoaded', () => {
     // ========================================================
     // 5. DATASET HISTORY & SELECTION
     // ========================================================
-    let cachedHistoryDatasets = [];
-
     function renderHistoryTable(datasets) {
         const tbody = document.querySelector('#historyTable tbody');
         if (!tbody) return;
         tbody.innerHTML = '';
 
         if (!datasets || datasets.length === 0) {
+            const searchInput = document.getElementById('historySearchInput');
+            const hasQuery = Boolean(searchInput && searchInput.value.trim());
             const tr = document.createElement('tr');
-            tr.innerHTML = `<td colspan="8" style="text-align:center; padding:24px; color:var(--text-muted);">No matching datasets found in history.</td>`;
+            tr.innerHTML = `<td colspan="8" style="text-align:center; padding:24px; color:var(--text-muted);">${hasQuery ? 'No matching datasets found in history.' : 'No datasets uploaded yet. Go to Upload Dataset to add your first file.'}</td>`;
             tbody.appendChild(tr);
             return;
         }
@@ -789,25 +907,32 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadDatasetHistory() {
-        const res = await fetch('/api/datasets');
+        const res = await authFetch('/api/datasets');
+        if (!res.ok) return;
         const data = await res.json();
         cachedHistoryDatasets = Array.isArray(data.datasets) ? data.datasets : [];
 
+        const chatPill = document.getElementById('floatChatDatasetPill');
+        const activeLabel = document.getElementById('activeDatasetLabel');
+        let activeDs = null;
         cachedHistoryDatasets.forEach(d => {
-            if (d.is_active) {
-                const activeLabel = document.getElementById('activeDatasetLabel');
-                if (activeLabel) activeLabel.textContent = `Active: ${d.filename}`;
-                if (document.getElementById('floatChatDatasetPill')) {
-                    document.getElementById('floatChatDatasetPill').textContent = `QA: ${d.filename}`;
-                }
-            }
+            if (d.is_active) activeDs = d;
         });
+
+        if (activeDs) {
+            if (activeLabel) activeLabel.textContent = `Active: ${activeDs.filename}`;
+            if (chatPill) chatPill.textContent = `QA: ${activeDs.filename}`;
+        } else {
+            if (activeLabel) activeLabel.textContent = 'No Active Dataset';
+            if (chatPill) chatPill.textContent = 'No Active Dataset';
+        }
 
         filterHistoryTable();
     }
 
     async function switchActiveDataset(dsId) {
-        const res = await fetch(`/api/datasets/select/${dsId}`, {method: 'POST'});
+        const res = await authFetch(`/api/datasets/select/${dsId}`, {method: 'POST'});
+        if (!res.ok) return;
         const data = await res.json();
         if (data.success) {
             showToast(`Active dataset switched to: ${data.metadata.filename}`);
@@ -821,11 +946,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function deleteDataset(dsId) {
-        const res = await fetch(`/api/datasets/${dsId}`, {method: 'DELETE'});
+        const res = await authFetch(`/api/datasets/${dsId}`, {method: 'DELETE'});
+        if (!res.ok) return;
         const data = await res.json();
         if (data.success) {
             showToast('Dataset deleted.', 'info');
             loadDatasetHistory();
+            loadDashboard();
+            loadAnalytics();
+            loadCatalogProducts();
+            loadPrediction();
             loadDbStatistics();
         }
     }
@@ -879,7 +1009,7 @@ document.addEventListener('DOMContentLoaded', () => {
             formData.append('file', file);
 
             try {
-                const res = await fetch('/api/upload', {
+                const res = await authFetch('/api/upload', {
                     method: 'POST',
                     body: formData
                 });
@@ -1173,9 +1303,15 @@ document.addEventListener('DOMContentLoaded', () => {
     // ========================================================
     async function loadDashboard() {
         // 1. KPIs
-        const kpiRes = await fetch('/api/kpis');
+        const kpiRes = await authFetch('/api/kpis');
+        if (!kpiRes.ok) return;
         const kpiData = await kpiRes.json();
-        
+
+        const emptyBanner = document.getElementById('emptyDashboardBanner');
+        if (emptyBanner) {
+            emptyBanner.style.display = kpiData.has_dataset ? 'none' : 'flex';
+        }
+
         document.getElementById('kpiRevenue').textContent = `£${kpiData.kpis.total_revenue.toLocaleString()}`;
         document.getElementById('kpiOrders').textContent = kpiData.kpis.total_orders.toLocaleString();
         document.getElementById('kpiCustomers').textContent = kpiData.kpis.total_customers.toLocaleString();
@@ -1183,36 +1319,37 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('kpiAvgOrder').textContent = `£${kpiData.kpis.avg_order_value.toFixed(2)}`;
 
         // 2. Monthly Revenue Trend Line Chart
-        const mRes = await fetch('/api/charts/monthly-revenue');
-        const mData = await mRes.json();
+        const mRes = await authFetch('/api/charts/monthly-revenue');
+        const mData = mRes.ok ? await mRes.json() : [];
         renderLineChart('chartMonthlyRevenue', mData.map(d => d.YearMonth), mData.map(d => d.Revenue), 'Monthly Revenue (£)', '#FFFFFF');
 
         // 3. Daily Sales Distribution Line Chart
-        const dRes = await fetch('/api/charts/daily-sales');
-        const dData = await dRes.json();
+        const dRes = await authFetch('/api/charts/daily-sales');
+        const dData = dRes.ok ? await dRes.json() : [];
         renderLineChart('chartDailySales', dData.map(d => d.Date), dData.map(d => d.Revenue), 'Daily Revenue (£)', '#10A37F');
 
         // 4. Top 10 Products Bar Chart
-        const tpRes = await fetch('/api/charts/top-products');
-        const tpData = await tpRes.json();
+        const tpRes = await authFetch('/api/charts/top-products');
+        const tpData = tpRes.ok ? await tpRes.json() : [];
         renderBarChart('chartTopProducts', tpData.map(d => d.Product.substring(0, 18) + '...'), tpData.map(d => d.Revenue), 'Revenue (£)', '#B4B4B4');
 
         // 5. Top 10 Customers Bar Chart
-        const tcRes = await fetch('/api/charts/top-customers');
-        const tcData = await tcRes.json();
+        const tcRes = await authFetch('/api/charts/top-customers');
+        const tcData = tcRes.ok ? await tcRes.json() : [];
         renderBarChart('chartTopCustomers', tcData.map(d => d.Customer), tcData.map(d => d.Revenue), 'Total Spend (£)', '#71717A');
     }
 
     async function loadAnalytics() {
         // Weekday & Hourly Charts
-        const whRes = await fetch('/api/charts/weekday-hour');
+        const whRes = await authFetch('/api/charts/weekday-hour');
+        if (!whRes.ok) return;
         const whData = await whRes.json();
-        renderBarChart('chartWeekdayRevenue', whData.weekday.map(d => d.Weekday), whData.weekday.map(d => d.Revenue), 'Revenue (£)', '#FFFFFF');
-        renderLineChart('chartHourlyRevenue', whData.hourly.map(d => d.Hour), whData.hourly.map(d => d.Revenue), 'Revenue (£)', '#10A37F');
+        renderBarChart('chartWeekdayRevenue', (whData.weekday || []).map(d => d.Weekday), (whData.weekday || []).map(d => d.Revenue), 'Revenue (£)', '#FFFFFF');
+        renderLineChart('chartHourlyRevenue', (whData.hourly || []).map(d => d.Hour), (whData.hourly || []).map(d => d.Revenue), 'Revenue (£)', '#10A37F');
 
         // RFM Segment Breakdown
-        const segRes = await fetch('/api/segmentation');
-        const segData = await segRes.json();
+        const segRes = await authFetch('/api/segmentation');
+        const segData = segRes.ok ? await segRes.json() : { summary: [] };
 
         const setPersonaCard = (cntId, spendId, count, totalSpend, subtitle) => {
             const cntEl = document.getElementById(cntId);
@@ -1242,17 +1379,22 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         // Summary Audit Table
-        const sumRes = await fetch('/api/summary');
+        const sumRes = await authFetch('/api/summary');
+        if (!sumRes.ok) return;
         const sumData = await sumRes.json();
         const tbody = document.querySelector('#summaryAuditTable tbody');
         if (tbody) {
-            tbody.innerHTML = `
-                <tr><td>Active Dataset Filename</td><td><strong>${sumData.active_dataset.filename}</strong></td></tr>
-                <tr><td>Cleaned Line Items</td><td>${sumData.summary.num_rows.toLocaleString()}</td></tr>
-                <tr><td>Catalog SKUs Count</td><td>${sumData.summary.unique_counts.Description ? sumData.summary.unique_counts.Description.toLocaleString() : 'N/A'}</td></tr>
-                <tr><td>Unique Customer Accounts</td><td>${sumData.summary.unique_counts.CustomerID ? sumData.summary.unique_counts.CustomerID.toLocaleString() : 'N/A'}</td></tr>
-                <tr><td>Data Engine</td><td><span class="pill pill-emerald">Enterprise Analytics Core</span></td></tr>
-            `;
+            if (!sumData.has_dataset || !sumData.active_dataset) {
+                tbody.innerHTML = '<tr><td colspan="2" style="text-align:center; color:var(--text-muted); padding:16px;">No active dataset uploaded yet. Upload a file to view schema audit details.</td></tr>';
+            } else {
+                tbody.innerHTML = `
+                    <tr><td>Active Dataset Filename</td><td><strong>${sumData.active_dataset.filename}</strong></td></tr>
+                    <tr><td>Cleaned Line Items</td><td>${sumData.summary.num_rows.toLocaleString()}</td></tr>
+                    <tr><td>Catalog SKUs Count</td><td>${sumData.summary.unique_counts.Description ? sumData.summary.unique_counts.Description.toLocaleString() : 'N/A'}</td></tr>
+                    <tr><td>Unique Customer Accounts</td><td>${sumData.summary.unique_counts.CustomerID ? sumData.summary.unique_counts.CustomerID.toLocaleString() : 'N/A'}</td></tr>
+                    <tr><td>Data Engine</td><td><span class="pill pill-emerald">Enterprise Analytics Core</span></td></tr>
+                `;
+            }
         }
     }
 
@@ -1262,7 +1404,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const horizon = horizonEl ? horizonEl.value : 14;
         const modelType = modelEl ? modelEl.value : 'lstm';
 
-        const res = await fetch(`/api/forecast?days=${horizon}&model=${encodeURIComponent(modelType)}`);
+        const res = await authFetch(`/api/forecast?days=${horizon}&model=${encodeURIComponent(modelType)}`);
+        if (!res.ok) return;
         const data = await res.json();
 
         document.getElementById('rfMAE').textContent = `£${data.metrics.mae.toLocaleString()}`;
@@ -1276,21 +1419,22 @@ document.addEventListener('DOMContentLoaded', () => {
             if (window.lucide) lucide.createIcons();
         }
 
-        const histLabels = data.historical.map(d => d.Date);
-        const histData = data.historical.map(d => d.Revenue);
-        const futLabels = data.future.map(d => d.Date);
-        const futData = data.future.map(d => d.Predicted_Sales);
+        const histLabels = (data.historical || []).map(d => d.Date);
+        const histData = (data.historical || []).map(d => d.Revenue);
+        const futLabels = (data.future || []).map(d => d.Date);
+        const futData = (data.future || []).map(d => d.Predicted_Sales);
 
         renderForecastChart('chartForecast', histLabels, histData, futLabels, futData, `${shortModel} Neural Forecast (£)`);
     }
 
     async function loadCatalogProducts() {
-        const res = await fetch('/api/products');
+        const res = await authFetch('/api/products');
+        if (!res.ok) return;
         const data = await res.json();
         const select = document.getElementById('recProductSelect');
         if (select) {
             select.innerHTML = '<option value="">Select a product to view market basket recommendations...</option>';
-            data.products.slice(0, 100).forEach(p => {
+            (data.products || []).slice(0, 100).forEach(p => {
                 const opt = document.createElement('option');
                 opt.value = p;
                 opt.textContent = p;
@@ -1303,6 +1447,13 @@ document.addEventListener('DOMContentLoaded', () => {
     // 🤖 8. FLOATING CHATBOT WIDGET (Drawn in Sketch Bottom-Right)
     // ========================================================
     function initEventListeners() {
+        const btnEmptyDashUpload = document.getElementById('btnEmptyDashUpload');
+        if (btnEmptyDashUpload) {
+            btnEmptyDashUpload.addEventListener('click', () => {
+                const uploadNav = document.querySelector('.sidebar .nav-item[data-tab="upload"]');
+                if (uploadNav) uploadNav.click();
+            });
+        }
         // Forecast Horizon Slider & Model Selector
         const horizonSlider = document.getElementById('forecastHorizon');
         if (horizonSlider) {
@@ -1390,11 +1541,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const currentUser = userJson ? JSON.parse(userJson).username : 'retail_user';
 
         try {
-            const res = await fetch('/api/chat', {
+            const res = await authFetch('/api/chat', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({query: q, username: currentUser})
             });
+            if (!res.ok) {
+                botDiv.innerHTML = '<span style="color:#EF4444;">Please sign in again to query your assistant.</span>';
+                return;
+            }
             const data = await res.json();
             
             // Format Markdown text to HTML safely
@@ -1501,9 +1656,26 @@ document.addEventListener('DOMContentLoaded', () => {
         if (charts[canvasId]) charts[canvasId].destroy();
         const ctx = document.getElementById(canvasId).getContext('2d');
 
+        if (!histLabels.length && !futLabels.length) {
+            charts[canvasId] = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: [],
+                    datasets: [
+                        { label: 'Historical Daily Revenue (£)', data: [], borderColor: '#FFFFFF', borderWidth: 2 },
+                        { label: forecastLabel, data: [], borderColor: '#10A37F', borderDash: [5, 5], borderWidth: 3 }
+                    ]
+                },
+                options: getDarkChartOptions()
+            });
+            return;
+        }
+
         const combinedLabels = [...histLabels, ...futLabels];
         const histSeries = [...histData, ...Array(futLabels.length).fill(null)];
-        const futSeries = [...Array(histLabels.length - 1).fill(null), histData[histData.length - 1], ...futData];
+        const futSeries = histData.length > 0
+            ? [...Array(histLabels.length - 1).fill(null), histData[histData.length - 1], ...futData]
+            : [...futData];
 
         charts[canvasId] = new Chart(ctx, {
             type: 'line',

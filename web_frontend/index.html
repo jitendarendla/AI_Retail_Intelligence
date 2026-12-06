@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Retail Intelligence Platform | Analytics & Forecasting</title>
-    <link rel="stylesheet" href="/static/style.css?v=chatgpt_black_v9">
+    <link rel="stylesheet" href="/static/style.css?v=chatgpt_black_v10">
     <style>
         * {
             scrollbar-width: none !important;
@@ -423,6 +423,17 @@
 
                 <!-- TAB 1: EXECUTIVE DASHBOARD -->
                 <div id="tab-dashboard" class="tab-content active">
+                    <div id="emptyDashboardBanner" class="empty-dashboard-banner" style="display:none;">
+                        <div class="empty-dashboard-text">
+                            <h3><i data-lucide="inbox" style="width:18px; height:18px; color:var(--text-primary);"></i> No Dataset Uploaded Yet</h3>
+                            <p>Your workspace starts empty. Upload a retail CSV or Excel dataset to populate KPIs, sales analytics, neural forecasts, and AI insights.</p>
+                        </div>
+                        <button type="button" id="btnEmptyDashUpload" class="btn-primary" style="padding:10px 20px; display:inline-flex; align-items:center; gap:8px; flex-shrink:0;">
+                            <i data-lucide="upload-cloud" style="width:16px; height:16px;"></i>
+                            Upload Dataset
+                        </button>
+                    </div>
+
                     <div class="kpi-grid">
                         <div class="kpi-card">
                             <div class="kpi-top-row">
@@ -935,7 +946,7 @@
     </div>
 
     <!-- Custom JS -->
-    <script src="/static/app.js?v=chatgpt_black_v9"></script>
+    <script src="/static/app.js?v=chatgpt_black_v10"></script>
     <script>
         document.addEventListener('DOMContentLoaded', () => {
             if (window.lucide) {

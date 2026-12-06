@@ -6,15 +6,23 @@ import secrets
 import datetime
 from typing import Optional, List, Dict, Any
 
-# PostgreSQL Database Configuration
+# PostgreSQL Database Configuration (supports Render DATABASE_URL or individual PG_* env vars)
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 PG_HOST = os.getenv("PG_HOST", "localhost")
 PG_PORT = int(os.getenv("PG_PORT", 5432))
 PG_USER = os.getenv("PG_USER", "postgre")
 PG_PASSWORD = os.getenv("PG_PASSWORD", "Sonu@801")
 PG_DBNAME = os.getenv("PG_DBNAME", "retail_intelligence")
 
+
 def get_db_connection():
     """Create and return a PostgreSQL connection with DictCursor."""
+    if DATABASE_URL:
+        conn_url = DATABASE_URL
+        if conn_url.startswith("postgres://"):
+            conn_url = "postgresql://" + conn_url[len("postgres://"):]
+        return psycopg2.connect(conn_url, cursor_factory=psycopg2.extras.DictCursor)
+
     try:
         conn = psycopg2.connect(
             host=PG_HOST,
@@ -193,6 +201,8 @@ def init_db():
     ]
     for col_name, col_def in profile_columns:
         cursor.execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col_name} {col_def};")
+
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_datasets_user_id ON datasets(user_id);")
 
     cursor.close()
     conn.close()
@@ -554,7 +564,11 @@ def change_user_password(token: str, old_password: str, new_password: str) -> No
 # ==========================================
 
 def save_dataset_record(metadata: Dict[str, Any], artifacts: Dict[str, str], set_active: bool = True):
-    """Persist new dataset metadata and storage paths in PostgreSQL."""
+    """Persist new dataset metadata and storage paths in PostgreSQL scoped to its owner."""
+    user_id = metadata.get("user_id")
+    if user_id is None:
+        raise ValueError("user_id is required to save a dataset record.")
+
     conn = get_db_connection()
     conn.autocommit = True
     cursor = conn.cursor()
@@ -562,7 +576,7 @@ def save_dataset_record(metadata: Dict[str, Any], artifacts: Dict[str, str], set
     d_id = metadata["dataset_id"]
 
     if set_active:
-        cursor.execute("UPDATE datasets SET is_active = FALSE;")
+        cursor.execute("UPDATE datasets SET is_active = FALSE WHERE user_id = %s;", (user_id,))
 
     cursor.execute("""
         INSERT INTO datasets (
@@ -575,7 +589,7 @@ def save_dataset_record(metadata: Dict[str, Any], artifacts: Dict[str, str], set
             total_revenue = EXCLUDED.total_revenue,
             cleaned_rows = EXCLUDED.cleaned_rows;
     """, (
-        d_id, metadata.get("user_id", 1), metadata["filename"], metadata.get("file_path", ""),
+        d_id, user_id, metadata["filename"], metadata.get("file_path", ""),
         metadata["upload_time"], metadata.get("raw_rows", 0), metadata.get("cleaned_rows", 0),
         metadata.get("total_revenue", 0.0), metadata.get("total_customers", 0),
         metadata.get("total_products", 0), metadata.get("mined_rules", 0),
@@ -599,12 +613,12 @@ def save_dataset_record(metadata: Dict[str, Any], artifacts: Dict[str, str], set
     conn.close()
 
 
-def list_datasets_from_db() -> List[Dict[str, Any]]:
-    """Retrieve all archived datasets with active flags from PostgreSQL."""
+def list_datasets_from_db(user_id: int) -> List[Dict[str, Any]]:
+    """Retrieve archived datasets belonging to a specific user from PostgreSQL."""
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    cursor.execute("SELECT * FROM datasets ORDER BY created_at DESC;")
+    cursor.execute("SELECT * FROM datasets WHERE user_id = %s ORDER BY created_at DESC;", (user_id,))
     rows = cursor.fetchall()
     cursor.close()
     conn.close()
@@ -613,6 +627,7 @@ def list_datasets_from_db() -> List[Dict[str, Any]]:
     for r in rows:
         result.append({
             "dataset_id": r["dataset_id"],
+            "user_id": r["user_id"],
             "filename": r["filename"],
             "upload_time": r["upload_time"],
             "raw_rows": r["raw_rows"],
@@ -627,24 +642,25 @@ def list_datasets_from_db() -> List[Dict[str, Any]]:
     return result
 
 
-def set_active_dataset_in_db(dataset_id: str) -> Optional[Dict[str, Any]]:
-    """Set specified dataset as active in PostgreSQL."""
+def set_active_dataset_in_db(dataset_id: str, user_id: int) -> Optional[Dict[str, Any]]:
+    """Set specified dataset as active in PostgreSQL for its owner."""
     conn = get_db_connection()
     conn.autocommit = True
     cursor = conn.cursor()
 
-    cursor.execute("SELECT * FROM datasets WHERE dataset_id = %s;", (dataset_id,))
+    cursor.execute("SELECT * FROM datasets WHERE dataset_id = %s AND user_id = %s;", (dataset_id, user_id))
     row = cursor.fetchone()
     if not row:
         cursor.close()
         conn.close()
         return None
 
-    cursor.execute("UPDATE datasets SET is_active = FALSE;")
-    cursor.execute("UPDATE datasets SET is_active = TRUE WHERE dataset_id = %s;", (dataset_id,))
+    cursor.execute("UPDATE datasets SET is_active = FALSE WHERE user_id = %s;", (user_id,))
+    cursor.execute("UPDATE datasets SET is_active = TRUE WHERE dataset_id = %s AND user_id = %s;", (dataset_id, user_id))
 
     meta = {
         "dataset_id": row["dataset_id"],
+        "user_id": row["user_id"],
         "filename": row["filename"],
         "upload_time": row["upload_time"],
         "raw_rows": row["raw_rows"],
@@ -661,30 +677,35 @@ def set_active_dataset_in_db(dataset_id: str) -> Optional[Dict[str, Any]]:
     return meta
 
 
-def get_active_dataset_record() -> Optional[Dict[str, Any]]:
-    """Retrieve active dataset record and artifact paths from PostgreSQL."""
+def get_active_dataset_record(user_id: int) -> Optional[Dict[str, Any]]:
+    """Retrieve active dataset record and artifact paths for a specific user from PostgreSQL."""
     conn = get_db_connection()
+    conn.autocommit = True
     cursor = conn.cursor()
 
     cursor.execute("""
         SELECT d.*, a.cleaned_path, a.rfm_path, a.rules_path, a.daily_path
         FROM datasets d
         LEFT JOIN dataset_artifacts a ON d.dataset_id = a.dataset_id
-        WHERE d.is_active = TRUE
+        WHERE d.user_id = %s AND d.is_active = TRUE
+        ORDER BY d.created_at DESC
         LIMIT 1;
-    """)
+    """, (user_id,))
     row = cursor.fetchone()
 
-    # Fallback to default if none active
+    # If the user has datasets but none marked active, select their latest upload
     if not row:
         cursor.execute("""
             SELECT d.*, a.cleaned_path, a.rfm_path, a.rules_path, a.daily_path
             FROM datasets d
             LEFT JOIN dataset_artifacts a ON d.dataset_id = a.dataset_id
-            WHERE d.dataset_id = 'default'
+            WHERE d.user_id = %s
+            ORDER BY d.created_at DESC
             LIMIT 1;
-        """)
+        """, (user_id,))
         row = cursor.fetchone()
+        if row:
+            cursor.execute("UPDATE datasets SET is_active = TRUE WHERE dataset_id = %s;", (row["dataset_id"],))
 
     cursor.close()
     conn.close()
@@ -693,15 +714,15 @@ def get_active_dataset_record() -> Optional[Dict[str, Any]]:
     return dict(row)
 
 
-def delete_dataset_from_db(dataset_id: str) -> bool:
-    """Delete custom dataset record from PostgreSQL."""
+def delete_dataset_from_db(dataset_id: str, user_id: int) -> bool:
+    """Delete custom dataset record belonging to a specific user from PostgreSQL."""
     if dataset_id == "default":
         return False
     conn = get_db_connection()
     conn.autocommit = True
     cursor = conn.cursor()
 
-    cursor.execute("SELECT is_active FROM datasets WHERE dataset_id = %s;", (dataset_id,))
+    cursor.execute("SELECT is_active FROM datasets WHERE dataset_id = %s AND user_id = %s;", (dataset_id, user_id))
     row = cursor.fetchone()
     if not row:
         cursor.close()
@@ -709,10 +730,16 @@ def delete_dataset_from_db(dataset_id: str) -> bool:
         return False
 
     was_active = bool(row["is_active"])
-    cursor.execute("DELETE FROM datasets WHERE dataset_id = %s;", (dataset_id,))
+    cursor.execute("DELETE FROM datasets WHERE dataset_id = %s AND user_id = %s;", (dataset_id, user_id))
 
     if was_active:
-        cursor.execute("UPDATE datasets SET is_active = TRUE WHERE dataset_id = 'default';")
+        cursor.execute(
+            "SELECT dataset_id FROM datasets WHERE user_id = %s ORDER BY created_at DESC LIMIT 1;",
+            (user_id,)
+        )
+        next_row = cursor.fetchone()
+        if next_row:
+            cursor.execute("UPDATE datasets SET is_active = TRUE WHERE dataset_id = %s;", (next_row["dataset_id"],))
 
     cursor.close()
     conn.close()
@@ -741,7 +768,7 @@ def log_chat_query(dataset_id: str, username: str, query: str, response: str, is
         print(f"PostgreSQL chat log warning: {e}")
 
 
-def get_db_statistics() -> Dict[str, Any]:
+def get_db_statistics(user_id: Optional[int] = None) -> Dict[str, Any]:
     """Provide PostgreSQL production database health and statistics metrics."""
     try:
         conn = get_db_connection()
@@ -750,7 +777,10 @@ def get_db_statistics() -> Dict[str, Any]:
         cursor.execute("SELECT COUNT(*) as cnt FROM users;")
         total_users = cursor.fetchone()["cnt"]
 
-        cursor.execute("SELECT COUNT(*) as cnt FROM datasets;")
+        if user_id is not None:
+            cursor.execute("SELECT COUNT(*) as cnt FROM datasets WHERE user_id = %s;", (user_id,))
+        else:
+            cursor.execute("SELECT COUNT(*) as cnt FROM datasets;")
         total_datasets = cursor.fetchone()["cnt"]
 
         cursor.execute("SELECT COUNT(*) as cnt FROM user_sessions;")
@@ -759,7 +789,7 @@ def get_db_statistics() -> Dict[str, Any]:
         cursor.execute("SELECT COUNT(*) as cnt FROM chat_logs;")
         total_chats = cursor.fetchone()["cnt"]
 
-        cursor.execute("SELECT pg_database_size(%s) as size;", (PG_DBNAME,))
+        cursor.execute("SELECT pg_database_size(current_database()) as size;")
         db_size_bytes = cursor.fetchone()["size"]
 
         cursor.execute("SELECT version();")

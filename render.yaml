@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: retail-intelligence-platform
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.0.0" && pip install --no-cache-dir -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: DATABASE_URL
+        fromDatabase:
+          name: retail-ai-db
+          property: connectionString
+      - key: GOOGLE_CLIENT_ID
+        value: 815551152014-sfm7lgsvisfua5o1f2fh26o4r4d3kd0p.apps.googleusercontent.com
+
+databases:
+  - name: retail-ai-db
+    databaseName: retail_intelligence
+    user: retail_admin
+    plan: free
