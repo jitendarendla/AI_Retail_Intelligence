@@ -1,6 +1,8 @@
 import os
-import pandas as pd
+import pickle
 import numpy as np
+import pandas as pd
+
 
 def mean_absolute_error(y_true, y_pred):
     return float(np.mean(np.abs(np.asarray(y_true) - np.asarray(y_pred))))
@@ -16,59 +18,204 @@ def r2_score(y_true, y_pred):
     ss_tot = np.sum((y_true - np.mean(y_true)) ** 2)
     return float(1 - (ss_res / (ss_tot + 1e-8)))
 
+
 MODEL_DIR = "models"
-LSTM_MODEL_PATH = os.path.join(MODEL_DIR, "sales_forecast_lstm.pt")
-ANN_MODEL_PATH = os.path.join(MODEL_DIR, "sales_forecast_ann.pt")
+LSTM_MODEL_PATH = os.path.join(MODEL_DIR, "sales_forecast_lstm.pkl")
+ANN_MODEL_PATH = os.path.join(MODEL_DIR, "sales_forecast_ann.pkl")
 DAILY_SALES_PATH = os.path.join("data", "processed", "daily_sales.csv")
 
 # In-memory cache keyed by (num_days, total_revenue, model_type) to make slider horizon updates instant
 _FORECAST_CACHE = {}
-_TORCH_BUNDLE = None
 
 
-def _get_torch_models():
-    """Lazy-import PyTorch only when neural forecasting runs (saves ~180MB RSS at startup/upload)."""
-    global _TORCH_BUNDLE
-    if _TORCH_BUNDLE is not None:
-        return _TORCH_BUNDLE
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    x_clipped = np.clip(x, -30.0, 30.0)
+    return 1.0 / (1.0 + np.exp(-x_clipped))
 
-    import torch
-    import torch.nn as nn
 
-    class SalesANN(nn.Module):
-        """Multi-Layer Perceptron (Artificial Neural Network) for daily sales regression."""
-        def __init__(self, input_dim: int):
-            super().__init__()
-            self.net = nn.Sequential(
-                nn.Linear(input_dim, 32),
-                nn.ReLU(),
-                nn.Dropout(0.15),
-                nn.Linear(32, 16),
-                nn.ReLU(),
-                nn.Linear(16, 1),
-            )
+class NumpyANNRegressor:
+    """Lightweight pure-NumPy 2-hidden-layer MLP trained with Adam (zero PyTorch RSS overhead)."""
 
-        def forward(self, x):
-            return self.net(x)
+    def __init__(self, input_dim: int, h1: int = 32, h2: int = 16, seed: int = 42):
+        rng = np.random.default_rng(seed)
+        self.params = {
+            "W1": (rng.standard_normal((input_dim, h1)) * np.sqrt(1.0 / max(1, input_dim))).astype(np.float64),
+            "b1": np.zeros((1, h1), dtype=np.float64),
+            "W2": (rng.standard_normal((h1, h2)) * np.sqrt(1.0 / h1)).astype(np.float64),
+            "b2": np.zeros((1, h2), dtype=np.float64),
+            "W3": (rng.standard_normal((h2, 1)) * np.sqrt(1.0 / h2)).astype(np.float64),
+            "b3": np.zeros((1, 1), dtype=np.float64),
+        }
 
-    class SalesLSTM(nn.Module):
-        """Hybrid LSTM sequence network fused with target-day calendar context."""
-        def __init__(self, seq_input_dim: int = 8, ctx_dim: int = 12):
-            super().__init__()
-            self.lstm = nn.LSTM(seq_input_dim, 16, num_layers=1, batch_first=True)
-            self.head = nn.Sequential(
-                nn.Linear(16 + ctx_dim, 24),
-                nn.ReLU(),
-                nn.Linear(24, 1),
-            )
+    def forward(self, X: np.ndarray, cache: bool = False):
+        z1 = X @ self.params["W1"] + self.params["b1"]
+        a1 = np.tanh(z1)
+        z2 = a1 @ self.params["W2"] + self.params["b2"]
+        a2 = np.tanh(z2)
+        out = a2 @ self.params["W3"] + self.params["b3"]
+        if cache:
+            return out, (X, a1, a2)
+        return out
 
-        def forward(self, seq_x, ctx_x):
-            out, _ = self.lstm(seq_x)
-            combined = torch.cat([out[:, -1, :], ctx_x], dim=1)
-            return self.head(combined)
+    def fit(self, X: np.ndarray, y: np.ndarray, epochs: int = 240, lr: float = 0.02, weight_decay: float = 1e-3):
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64).reshape(-1, 1)
+        n = max(1, len(X))
+        m = {k: np.zeros_like(v) for k, v in self.params.items()}
+        v = {k: np.zeros_like(v) for k, v in self.params.items()}
+        beta1, beta2, eps = 0.9, 0.999, 1e-8
 
-    _TORCH_BUNDLE = (torch, nn, SalesANN, SalesLSTM)
-    return _TORCH_BUNDLE
+        for t in range(1, epochs + 1):
+            preds, (x_in, a1, a2) = self.forward(X, cache=True)
+            err = preds - y
+            # Smooth Huber gradient
+            abs_err = np.abs(err)
+            d_out = np.where(abs_err <= 1.0, err, np.sign(err)) / n
+
+            dW3 = a2.T @ d_out + weight_decay * self.params["W3"]
+            db3 = np.sum(d_out, axis=0, keepdims=True)
+            da2 = d_out @ self.params["W3"].T
+            dz2 = da2 * (1.0 - a2 * a2)
+
+            dW2 = a1.T @ dz2 + weight_decay * self.params["W2"]
+            db2 = np.sum(dz2, axis=0, keepdims=True)
+            da1 = dz2 @ self.params["W2"].T
+            dz1 = da1 * (1.0 - a1 * a1)
+
+            dW1 = x_in.T @ dz1 + weight_decay * self.params["W1"]
+            db1 = np.sum(dz1, axis=0, keepdims=True)
+
+            grads = {"W1": dW1, "b1": db1, "W2": dW2, "b2": db2, "W3": dW3, "b3": db3}
+            for k, g in grads.items():
+                np.clip(g, -5.0, 5.0, out=g)
+                m[k] = beta1 * m[k] + (1.0 - beta1) * g
+                v[k] = beta2 * v[k] + (1.0 - beta2) * (g * g)
+                m_hat = m[k] / (1.0 - beta1 ** t)
+                v_hat = v[k] / (1.0 - beta2 ** t)
+                self.params[k] -= lr * m_hat / (np.sqrt(v_hat) + eps)
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return self.forward(np.asarray(X, dtype=np.float64), cache=False).flatten()
+
+
+class NumpyLSTMRegressor:
+    """Pure-NumPy recurrent LSTM sequence network fused with calendar context features."""
+
+    def __init__(self, seq_input_dim: int = 8, ctx_dim: int = 12, hidden_dim: int = 16, seed: int = 42):
+        rng = np.random.default_rng(seed)
+        self.hidden_dim = hidden_dim
+        concat_dim = seq_input_dim + hidden_dim
+        scale_lstm = np.sqrt(1.0 / concat_dim)
+        head_in = hidden_dim + ctx_dim
+        self.params = {
+            "W_lstm": (rng.standard_normal((concat_dim, 4 * hidden_dim)) * scale_lstm).astype(np.float64),
+            "b_lstm": np.zeros((1, 4 * hidden_dim), dtype=np.float64),
+            "W_h1": (rng.standard_normal((head_in, 20)) * np.sqrt(1.0 / head_in)).astype(np.float64),
+            "b_h1": np.zeros((1, 20), dtype=np.float64),
+            "W_h2": (rng.standard_normal((20, 1)) * np.sqrt(1.0 / 20.0)).astype(np.float64),
+            "b_h2": np.zeros((1, 1), dtype=np.float64),
+        }
+        # Initialize forget-gate bias slightly positive for stable temporal memory
+        self.params["b_lstm"][:, :hidden_dim] = 1.0
+
+    def forward(self, seq_x: np.ndarray, ctx_x: np.ndarray, cache: bool = False):
+        n, seq_len, _ = seq_x.shape
+        H = self.hidden_dim
+        h = np.zeros((n, H), dtype=np.float64)
+        c = np.zeros((n, H), dtype=np.float64)
+        step_caches = [] if cache else None
+
+        for t in range(seq_len):
+            xh = np.concatenate([seq_x[:, t, :], h], axis=1)
+            gates = xh @ self.params["W_lstm"] + self.params["b_lstm"]
+            f_g = _sigmoid(gates[:, 0:H])
+            i_g = _sigmoid(gates[:, H:2 * H])
+            g_c = np.tanh(gates[:, 2 * H:3 * H])
+            o_g = _sigmoid(gates[:, 3 * H:4 * H])
+            c_next = f_g * c + i_g * g_c
+            tanh_c = np.tanh(c_next)
+            h_next = o_g * tanh_c
+            if cache:
+                step_caches.append((xh, c, f_g, i_g, g_c, o_g, tanh_c))
+            h, c = h_next, c_next
+
+        comb = np.concatenate([h, ctx_x], axis=1)
+        z1 = comb @ self.params["W_h1"] + self.params["b_h1"]
+        a1 = np.tanh(z1)
+        out = a1 @ self.params["W_h2"] + self.params["b_h2"]
+        if cache:
+            return out, (step_caches, comb, a1, seq_len)
+        return out
+
+    def fit(self, seq_x: np.ndarray, ctx_x: np.ndarray, y: np.ndarray, epochs: int = 140, lr: float = 0.02, weight_decay: float = 1e-3):
+        seq_x = np.asarray(seq_x, dtype=np.float64)
+        ctx_x = np.asarray(ctx_x, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64).reshape(-1, 1)
+        n = max(1, len(seq_x))
+        H = self.hidden_dim
+
+        m = {k: np.zeros_like(v) for k, v in self.params.items()}
+        v = {k: np.zeros_like(v) for k, v in self.params.items()}
+        beta1, beta2, eps = 0.9, 0.999, 1e-8
+
+        for t_step in range(1, epochs + 1):
+            preds, (step_caches, comb, a1, seq_len) = self.forward(seq_x, ctx_x, cache=True)
+            d_out = (preds - y) / n
+
+            dW_h2 = a1.T @ d_out + weight_decay * self.params["W_h2"]
+            db_h2 = np.sum(d_out, axis=0, keepdims=True)
+            da1 = d_out @ self.params["W_h2"].T
+            dz1 = da1 * (1.0 - a1 * a1)
+
+            dW_h1 = comb.T @ dz1 + weight_decay * self.params["W_h1"]
+            db_h1 = np.sum(dz1, axis=0, keepdims=True)
+            d_comb = dz1 @ self.params["W_h1"].T
+
+            dh_next = d_comb[:, :H]
+            dc_next = np.zeros_like(dh_next)
+            dW_lstm = np.zeros_like(self.params["W_lstm"])
+            db_lstm = np.zeros_like(self.params["b_lstm"])
+
+            for t in reversed(range(seq_len)):
+                xh, c_prev, f_g, i_g, g_c, o_g, tanh_c = step_caches[t]
+                do_g = dh_next * tanh_c
+                dc = dc_next + dh_next * o_g * (1.0 - tanh_c * tanh_c)
+                df_g = dc * c_prev
+                di_g = dc * g_c
+                dg_c = dc * i_g
+                dc_next = dc * f_g
+
+                d_gates = np.concatenate([
+                    df_g * f_g * (1.0 - f_g),
+                    di_g * i_g * (1.0 - i_g),
+                    dg_c * (1.0 - g_c * g_c),
+                    do_g * o_g * (1.0 - o_g),
+                ], axis=1)
+
+                dW_lstm += xh.T @ d_gates
+                db_lstm += np.sum(d_gates, axis=0, keepdims=True)
+                dxh = d_gates @ self.params["W_lstm"].T
+                dh_next = dxh[:, -H:]
+
+            dW_lstm += weight_decay * self.params["W_lstm"]
+            grads = {
+                "W_lstm": dW_lstm,
+                "b_lstm": db_lstm,
+                "W_h1": dW_h1,
+                "b_h1": db_h1,
+                "W_h2": dW_h2,
+                "b_h2": db_h2,
+            }
+            for k, g in grads.items():
+                np.clip(g, -5.0, 5.0, out=g)
+                m[k] = beta1 * m[k] + (1.0 - beta1) * g
+                v[k] = beta2 * v[k] + (1.0 - beta2) * (g * g)
+                m_hat = m[k] / (1.0 - beta1 ** t_step)
+                v_hat = v[k] / (1.0 - beta2 ** t_step)
+                self.params[k] -= lr * m_hat / (np.sqrt(v_hat) + eps)
+
+    def predict(self, seq_x: np.ndarray, ctx_x: np.ndarray) -> np.ndarray:
+        return self.forward(np.asarray(seq_x, dtype=np.float64), np.asarray(ctx_x, dtype=np.float64), cache=False).flatten()
 
 
 def prepare_daily_sales(df: pd.DataFrame) -> pd.DataFrame:
@@ -92,7 +239,6 @@ def _build_ann_features(daily_df: pd.DataFrame, max_lag: int) -> tuple[pd.DataFr
         df_feat[f"dow_{d}"] = (dow == d).astype(np.float32)
     df_feat["month_norm"] = (df_feat["Date"].dt.month / 12.0).astype(np.float32)
 
-    lag_cols = []
     if max_lag >= 28:
         df_feat["lag_1"] = df_feat["TotalPrice"].shift(1)
         df_feat["lag_7"] = df_feat["TotalPrice"].shift(7)
@@ -116,13 +262,12 @@ def _build_ann_features(daily_df: pd.DataFrame, max_lag: int) -> tuple[pd.DataFr
 
 
 def _train_ann(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
-    torch, nn, SalesANN, _ = _get_torch_models()
     n_days = len(daily)
     max_lag = 28 if n_days >= 45 else (7 if n_days >= 15 else 1)
     df_feat, feature_cols = _build_ann_features(daily, max_lag=max_lag)
 
-    X = df_feat[feature_cols].values.astype(np.float32)
-    y = df_feat["TotalPrice"].values.astype(np.float32).reshape(-1, 1)
+    X = df_feat[feature_cols].values.astype(np.float64)
+    y = df_feat["TotalPrice"].values.astype(np.float64)
     dates = df_feat["Date"]
 
     split_idx = max(1, min(len(X) - 1, int(len(X) * 0.8)))
@@ -131,43 +276,32 @@ def _train_ann(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
     y_mean = float(y[:split_idx].mean())
     y_std = float(y[:split_idx].std() + 1e-6)
 
-    X_tr = torch.tensor((X[:split_idx] - X_mean) / X_std, dtype=torch.float32)
-    X_te = torch.tensor((X[split_idx:] - X_mean) / X_std, dtype=torch.float32)
-    y_tr = torch.tensor((y[:split_idx] - y_mean) / y_std, dtype=torch.float32)
+    X_tr = (X[:split_idx] - X_mean) / X_std
+    X_te = (X[split_idx:] - X_mean) / X_std
+    y_tr = (y[:split_idx] - y_mean) / y_std
     y_actual = y[split_idx:].flatten()
 
-    torch.manual_seed(42)
-    np.random.seed(42)
-    model = SalesANN(input_dim=len(feature_cols))
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.005, weight_decay=0.02)
-    loss_fn = nn.HuberLoss()
-
-    model.train()
-    for _ in range(180):
-        optimizer.zero_grad()
-        loss = loss_fn(model(X_tr), y_tr)
-        loss.backward()
-        optimizer.step()
-
-    model.eval()
-    with torch.no_grad():
-        preds = np.clip(model(X_te).numpy().flatten() * y_std + y_mean, 0.0, None)
+    model = NumpyANNRegressor(input_dim=len(feature_cols), seed=42)
+    model.fit(X_tr, y_tr, epochs=240, lr=0.02, weight_decay=5e-3)
+    preds = np.clip(model.predict(X_te) * y_std + y_mean, 0.0, None)
 
     mae = float(mean_absolute_error(y_actual, preds))
     rmse = float(np.sqrt(mean_squared_error(y_actual, preds)))
     r2 = float(r2_score(y_actual, preds))
 
+    bundle = {
+        "model": model,
+        "X_mean": X_mean,
+        "X_std": X_std,
+        "y_mean": y_mean,
+        "y_std": y_std,
+        "feature_cols": feature_cols,
+        "max_lag": max_lag,
+    }
     if save_artifacts:
         os.makedirs(MODEL_DIR, exist_ok=True)
-        torch.save({
-            "model_state": model.state_dict(),
-            "X_mean": X_mean,
-            "X_std": X_std,
-            "y_mean": y_mean,
-            "y_std": y_std,
-            "feature_cols": feature_cols,
-            "max_lag": max_lag,
-        }, ANN_MODEL_PATH)
+        with open(ANN_MODEL_PATH, "wb") as f:
+            pickle.dump(bundle, f)
 
     return {
         "model_type": "ann",
@@ -178,24 +312,15 @@ def _train_ann(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
         "dates_test": dates.iloc[split_idx:],
         "y_test": y_actual,
         "preds": preds,
-        "bundle": {
-            "model": model,
-            "X_mean": X_mean,
-            "X_std": X_std,
-            "y_mean": y_mean,
-            "y_std": y_std,
-            "feature_cols": feature_cols,
-            "max_lag": max_lag,
-        },
+        "bundle": bundle,
     }
 
 
 def _train_lstm(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
-    torch, nn, _, SalesLSTM = _get_torch_models()
-    y_raw = daily["TotalPrice"].values.astype(np.float32)
+    y_raw = daily["TotalPrice"].values.astype(np.float64)
     dow_all = daily["Date"].dt.dayofweek.values
-    dow_oh = np.eye(7, dtype=np.float32)[dow_all]
-    m_feat = (daily["Date"].dt.month.values / 12.0).astype(np.float32).reshape(-1, 1)
+    dow_oh = np.eye(7, dtype=np.float64)[dow_all]
+    m_feat = (daily["Date"].dt.month.values / 12.0).astype(np.float64).reshape(-1, 1)
 
     seq_len = 14 if len(daily) >= 35 else max(3, min(7, len(daily) // 3))
     sp_raw = max(seq_len + 1, int(len(y_raw) * 0.8))
@@ -218,48 +343,31 @@ def _train_lstm(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
         ys_list.append(y_sc[i])
         target_dates.append(daily["Date"].iloc[i])
 
-    Xs_arr = np.array(Xs, dtype=np.float32)
-    Xc_arr = np.array(Xc, dtype=np.float32)
-    ys_arr = np.array(ys_list, dtype=np.float32).reshape(-1, 1)
+    Xs_arr = np.array(Xs, dtype=np.float64)
+    Xc_arr = np.array(Xc, dtype=np.float64)
+    ys_arr = np.array(ys_list, dtype=np.float64)
 
     split_idx = max(1, min(len(Xs_arr) - 1, int(len(Xs_arr) * 0.8)))
-    X_tr_s = torch.tensor(Xs_arr[:split_idx], dtype=torch.float32)
-    X_tr_c = torch.tensor(Xc_arr[:split_idx], dtype=torch.float32)
-    y_tr = torch.tensor(ys_arr[:split_idx], dtype=torch.float32)
-
-    X_te_s = torch.tensor(Xs_arr[split_idx:], dtype=torch.float32)
-    X_te_c = torch.tensor(Xc_arr[split_idx:], dtype=torch.float32)
     y_actual = ys_arr[split_idx:].flatten() * y_std + y_mean
 
-    torch.manual_seed(42)
-    np.random.seed(42)
-    model = SalesLSTM(seq_input_dim=8, ctx_dim=12)
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.005, weight_decay=0.05)
-    loss_fn = nn.MSELoss()
-
-    model.train()
-    for _ in range(180):
-        optimizer.zero_grad()
-        loss = loss_fn(model(X_tr_s, X_tr_c), y_tr)
-        loss.backward()
-        optimizer.step()
-
-    model.eval()
-    with torch.no_grad():
-        preds = np.clip(model(X_te_s, X_te_c).numpy().flatten() * y_std + y_mean, 0.0, None)
+    model = NumpyLSTMRegressor(seq_input_dim=8, ctx_dim=12, hidden_dim=16, seed=42)
+    model.fit(Xs_arr[:split_idx], Xc_arr[:split_idx], ys_arr[:split_idx], epochs=140, lr=0.02, weight_decay=5e-3)
+    preds = np.clip(model.predict(Xs_arr[split_idx:], Xc_arr[split_idx:]) * y_std + y_mean, 0.0, None)
 
     mae = float(mean_absolute_error(y_actual, preds))
     rmse = float(np.sqrt(mean_squared_error(y_actual, preds)))
     r2 = float(r2_score(y_actual, preds))
 
+    bundle = {
+        "model": model,
+        "y_mean": y_mean,
+        "y_std": y_std,
+        "seq_len": seq_len,
+    }
     if save_artifacts:
         os.makedirs(MODEL_DIR, exist_ok=True)
-        torch.save({
-            "model_state": model.state_dict(),
-            "y_mean": y_mean,
-            "y_std": y_std,
-            "seq_len": seq_len,
-        }, LSTM_MODEL_PATH)
+        with open(LSTM_MODEL_PATH, "wb") as f:
+            pickle.dump(bundle, f)
 
     return {
         "model_type": "lstm",
@@ -270,19 +378,14 @@ def _train_lstm(daily: pd.DataFrame, save_artifacts: bool = True) -> dict:
         "dates_test": pd.Series(target_dates[split_idx:]),
         "y_test": y_actual,
         "preds": preds,
-        "bundle": {
-            "model": model,
-            "y_mean": y_mean,
-            "y_std": y_std,
-            "seq_len": seq_len,
-        },
+        "bundle": bundle,
     }
 
 
 def train_sales_forecaster(df: pd.DataFrame, model_type: str = "lstm", save_artifacts: bool = True) -> dict:
     """
-    Train LSTM or ANN PyTorch neural network on daily sales.
-    Evaluate using MAE, RMSE, R² Score and optionally cache trained weights.
+    Train lightweight pure-NumPy LSTM or ANN neural network on daily sales.
+    Evaluates using MAE, RMSE, R2 Score and caches trained weights cleanly without heavy runtime memory.
     """
     model_key = (model_type or "lstm").strip().lower()
     if model_key not in ("lstm", "ann"):
@@ -332,21 +435,14 @@ def forecast_future_sales(daily_df: pd.DataFrame, days_ahead: int = 14, model_ty
     cached = _FORECAST_CACHE.get(cache_sig)
     bundle = cached.get("bundle") if cached else None
 
-    # Only fall back to disk checkpoints if this dataset was not explicitly marked short/unbundled
     if bundle is None and cached is None:
-        torch, _, SalesANN, SalesLSTM = _get_torch_models()
-        if model_key == "ann" and os.path.exists(ANN_MODEL_PATH):
-            ckpt = torch.load(ANN_MODEL_PATH, weights_only=False)
-            m = SalesANN(input_dim=len(ckpt["feature_cols"]))
-            m.load_state_dict(ckpt["model_state"])
-            m.eval()
-            bundle = {**ckpt, "model": m}
-        elif model_key == "lstm" and os.path.exists(LSTM_MODEL_PATH):
-            ckpt = torch.load(LSTM_MODEL_PATH, weights_only=False)
-            m = SalesLSTM()
-            m.load_state_dict(ckpt["model_state"])
-            m.eval()
-            bundle = {**ckpt, "model": m}
+        ckpt_path = ANN_MODEL_PATH if model_key == "ann" else LSTM_MODEL_PATH
+        if os.path.exists(ckpt_path):
+            try:
+                with open(ckpt_path, "rb") as f:
+                    bundle = pickle.load(f)
+            except Exception:
+                bundle = None
 
     last_known_date = daily["Date"].max()
     future_rows = []
@@ -358,9 +454,7 @@ def forecast_future_sales(daily_df: pd.DataFrame, days_ahead: int = 14, model_ty
             future_rows.append({"Date": next_date, "Predicted_Sales": avg_val, "Type": "Forecast"})
         return pd.DataFrame(future_rows)
 
-    torch, _, _, _ = _get_torch_models()
     model = bundle["model"]
-    model.eval()
 
     if model_key == "ann":
         X_mean = bundle["X_mean"]
@@ -392,10 +486,9 @@ def forecast_future_sales(daily_df: pd.DataFrame, days_ahead: int = 14, model_ty
             else:
                 lag_vals = [lag_1]
 
-            raw_vec = np.array(dow_vec + month_norm + lag_vals, dtype=np.float32)
-            norm_vec = torch.tensor(((raw_vec - X_mean) / X_std).reshape(1, -1), dtype=torch.float32)
-            with torch.no_grad():
-                pred_val = max(0.0, float(model(norm_vec).item() * y_std + y_mean))
+            raw_vec = np.array(dow_vec + month_norm + lag_vals, dtype=np.float64)
+            norm_vec = ((raw_vec - X_mean) / X_std).reshape(1, -1)
+            pred_val = max(0.0, float(model.predict(norm_vec)[0] * y_std + y_mean))
 
             future_rows.append({"Date": next_date, "Predicted_Sales": pred_val, "Type": "Forecast"})
             sales_hist.append(pred_val)
@@ -404,17 +497,17 @@ def forecast_future_sales(daily_df: pd.DataFrame, days_ahead: int = 14, model_ty
         y_std = bundle["y_std"]
         seq_len = bundle["seq_len"]
 
-        sales_sc = list(((daily["TotalPrice"].astype(np.float32).values - y_mean) / y_std))
+        sales_sc = list(((daily["TotalPrice"].astype(np.float64).values - y_mean) / y_std))
         dow_hist = list(daily["Date"].dt.dayofweek.values)
 
         for i in range(1, days_ahead + 1):
             next_date = last_known_date + pd.Timedelta(days=i)
             dow = next_date.dayofweek
-            dow_oh_target = np.eye(7, dtype=np.float32)[dow]
-            month_norm = np.array([next_date.month / 12.0], dtype=np.float32)
+            dow_oh_target = np.eye(7, dtype=np.float64)[dow]
+            month_norm = np.array([next_date.month / 12.0], dtype=np.float64)
 
-            win_sales = np.array(sales_sc[-seq_len:], dtype=np.float32).reshape(-1, 1)
-            win_dows = np.eye(7, dtype=np.float32)[dow_hist[-seq_len:]]
+            win_sales = np.array(sales_sc[-seq_len:], dtype=np.float64).reshape(-1, 1)
+            win_dows = np.eye(7, dtype=np.float64)[dow_hist[-seq_len:]]
             seq_mat = np.column_stack([win_sales, win_dows]).reshape(1, seq_len, 8)
 
             lag_1 = sales_sc[-1]
@@ -423,11 +516,10 @@ def forecast_future_sales(daily_df: pd.DataFrame, days_ahead: int = 14, model_ty
             ctx_vec = np.concatenate([
                 dow_oh_target,
                 month_norm,
-                np.array([lag_1, lag_7, lag_14, float(np.mean(sales_sc[-seq_len:]))], dtype=np.float32),
+                np.array([lag_1, lag_7, lag_14, float(np.mean(sales_sc[-seq_len:]))], dtype=np.float64),
             ]).reshape(1, -1)
 
-            with torch.no_grad():
-                pred_sc = float(model(torch.tensor(seq_mat), torch.tensor(ctx_vec)).item())
+            pred_sc = float(model.predict(seq_mat, ctx_vec)[0])
             pred_val = max(0.0, pred_sc * y_std + y_mean)
             pred_sc_clamped = (pred_val - y_mean) / y_std
 

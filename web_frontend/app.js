@@ -364,8 +364,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const isAuthed = await loadUserProfile();
         if (!isAuthed) return;
 
-        // Load User-Scoped Dashboard Data
-        loadDashboard();
+        // Load User-Scoped Dashboard Data (prime cache cleanly before secondary calls)
+        await loadDashboard();
         loadCatalogProducts();
         loadDatasetHistory();
         loadDbStatistics();
@@ -1079,18 +1079,35 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Poll background upload job so large files never hit proxy HTTP timeouts
                 if (data.status === 'processing' && data.job_id) {
                     const startedAt = Date.now();
+                    let consecutiveErrors = 0;
                     while (true) {
                         const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
                         statusDiv.innerHTML = `<span style="color:var(--text-secondary);">Processing <strong>${safeName}</strong> and running analytical models... (${elapsedSec}s)</span>`;
-                        await new Promise(r => setTimeout(r, 1200));
+                        await new Promise(r => setTimeout(r, 2000));
 
-                        const pollRes = await authFetch(`/api/upload/status/${encodeURIComponent(data.job_id)}`);
-                        const pollData = await safeParseJson(pollRes, 'Could not check upload progress.');
+                        let pollRes;
+                        let pollData;
+                        try {
+                            pollRes = await authFetch(`/api/upload/status/${encodeURIComponent(data.job_id)}`);
+                            pollData = await safeParseJson(pollRes, 'Could not check upload progress.');
+                        } catch (pollErr) {
+                            consecutiveErrors += 1;
+                            if (consecutiveErrors <= 6) {
+                                continue;
+                            }
+                            throw pollErr;
+                        }
+
                         if (!pollRes.ok) {
+                            if (pollRes.status >= 500 && consecutiveErrors < 6) {
+                                consecutiveErrors += 1;
+                                continue;
+                            }
                             statusDiv.innerHTML = `<span style="color:#EF4444;">Upload error: ${escapeHtml(pollData.detail || 'Upload failed.')}</span>`;
                             if (fileInput) fileInput.value = '';
                             return;
                         }
+                        consecutiveErrors = 0;
                         if (pollData.status === 'completed') {
                             data = pollData;
                             break;
@@ -1100,7 +1117,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             if (fileInput) fileInput.value = '';
                             return;
                         }
-                        if (Date.now() - startedAt > 180000) {
+                        if (Date.now() - startedAt > 420000) {
                             statusDiv.innerHTML = `<span style="color:#EF4444;">Upload processing is taking longer than expected. Check the History tab shortly.</span>`;
                             if (fileInput) fileInput.value = '';
                             return;
@@ -1128,9 +1145,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 showToast(`Dataset ${file.name} uploaded and analyzed.`);
+                await loadDashboard();
+                await loadAnalytics();
                 loadDatasetHistory();
-                loadDashboard();
-                loadAnalytics();
                 loadCatalogProducts();
                 loadPrediction();
                 loadDbStatistics();

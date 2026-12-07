@@ -3,6 +3,7 @@ import gc
 import re
 import sys
 import io
+import gzip
 import json
 import time
 import uuid
@@ -30,7 +31,7 @@ from utils.segmentation import calculate_rfm, train_customer_segmentation, load_
 from utils.market_basket import load_association_rules, recommend_products, generate_market_basket_rules
 from utils.sales_prediction import prepare_daily_sales, train_sales_forecaster, forecast_future_sales
 from utils.rag_assistant import RAGAssistant
-from utils.schema_adapter import read_uploaded_dataframe, adapt_dataframe, read_and_adapt_dataframe
+from utils.schema_adapter import read_uploaded_dataframe, adapt_dataframe, read_and_adapt_dataframe, read_csv_low_memory
 import database
 
 EXPOSE_API_DOCS = os.getenv("EXPOSE_API_DOCS", "false").strip().lower() == "true"
@@ -68,6 +69,7 @@ DATA_CACHE = {
     "datasets_registry": {}
 }
 MAX_CACHED_DATASETS = 1
+_ACTIVE_DATA_LOCK = threading.RLock()
 
 
 def _cache_dataset_entry(dataset_id: str, entry: dict):
@@ -78,6 +80,7 @@ def _cache_dataset_entry(dataset_id: str, entry: dict):
     while len(reg) >= MAX_CACHED_DATASETS:
         oldest_id = next(iter(reg))
         reg.pop(oldest_id, None)
+        RAG_ASSISTANTS_BY_DATASET.pop(oldest_id, None)
     reg[dataset_id] = entry
     gc.collect()
 
@@ -194,58 +197,124 @@ def init_default_dataset():
 
 
 def load_dataset_from_storage(dataset_id: str, user_id: int) -> Optional[dict]:
-    """Load dataset DataFrames from disk storage scoped to owner user_id."""
-    conn = database.get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT d.*, a.cleaned_path, a.rfm_path, a.rules_path, a.daily_path, a.raw_blob, a.raw_filename
-        FROM datasets d
-        LEFT JOIN dataset_artifacts a ON d.dataset_id = a.dataset_id
-        WHERE d.dataset_id = %s AND d.user_id = %s;
-    """, (dataset_id, user_id))
-    row = cursor.fetchone()
-    cursor.close()
-    conn.close()
+    """Load dataset DataFrames from disk or PostgreSQL storage scoped to owner user_id (single-flight)."""
+    with _ACTIVE_DATA_LOCK:
+        cached = DATA_CACHE["datasets_registry"].get(dataset_id)
+        if cached and cached.get("metadata", {}).get("user_id") == user_id:
+            return cached
 
-    if not row:
-        return None
+        conn = database.get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT d.*, a.cleaned_path, a.rfm_path, a.rules_path, a.daily_path, a.raw_blob, a.raw_filename
+            FROM datasets d
+            LEFT JOIN dataset_artifacts a ON d.dataset_id = a.dataset_id
+            WHERE d.dataset_id = %s AND d.user_id = %s;
+        """, (dataset_id, user_id))
+        row = cursor.fetchone()
+        cursor.close()
+        conn.close()
 
-    meta = {
-        "dataset_id": row["dataset_id"],
-        "user_id": row["user_id"],
-        "filename": row["filename"],
-        "upload_time": row["upload_time"],
-        "raw_rows": row["raw_rows"],
-        "cleaned_rows": row["cleaned_rows"],
-        "total_revenue": round(float(row["total_revenue"]), 2),
-        "total_customers": row["total_customers"],
-        "total_products": row["total_products"],
-        "mined_rules": row["mined_rules"],
-        "is_default": bool(row["is_default"]),
-        "is_active": bool(row["is_active"])
-    }
+        if not row:
+            return None
 
-    cleaned_path = row["cleaned_path"]
-    if cleaned_path and os.path.exists(cleaned_path):
-        df = pd.read_csv(cleaned_path)
+        meta = {
+            "dataset_id": row["dataset_id"],
+            "user_id": row["user_id"],
+            "filename": row["filename"],
+            "upload_time": row["upload_time"],
+            "raw_rows": row["raw_rows"],
+            "cleaned_rows": row["cleaned_rows"],
+            "total_revenue": round(float(row["total_revenue"]), 2),
+            "total_customers": row["total_customers"],
+            "total_products": row["total_products"],
+            "mined_rules": row["mined_rules"],
+            "is_default": bool(row["is_default"]),
+            "is_active": bool(row["is_active"])
+        }
+
+        cleaned_path = row["cleaned_path"]
+        rfm_path = row["rfm_path"]
+        rules_path = row["rules_path"]
+        daily_path = row["daily_path"]
+        is_default_ds = bool(row["is_default"])
+
+        # Evict any prior cached dataset & RAG references BEFORE loading to avoid two large DataFrames in RAM
+        if DATA_CACHE["datasets_registry"] or RAG_ASSISTANTS_BY_DATASET:
+            DATA_CACHE["datasets_registry"].clear()
+            RAG_ASSISTANTS_BY_DATASET.clear()
+            gc.collect()
+
+        if cleaned_path and os.path.exists(cleaned_path):
+            df = read_csv_low_memory(cleaned_path)
+        elif is_default_ds:
+            df = get_cleaned_data()
+        elif row.get("raw_blob"):
+            # Rehydrate dataset cleanly after ephemeral filesystem reset (e.g. Render restart)
+            blob_name = row.get("raw_filename") or row["filename"]
+            blob_data = row["raw_blob"]
+            del row
+            if blob_name == "__cleaned__.csv.gz":
+                df = read_csv_low_memory(io.BytesIO(blob_data), compression="gzip")
+                del blob_data
+            else:
+                blob_bytes = bytes(blob_data)
+                del blob_data
+                raw_df = read_uploaded_dataframe(blob_name, blob_bytes)
+                del blob_bytes
+                df, _ = adapt_dataframe(raw_df, mutate_in_place=True)
+                del raw_df
+        else:
+            return None
+
         if 'InvoiceDate' in df.columns:
             df['InvoiceDate'] = pd.to_datetime(df['InvoiceDate'])
-    elif bool(row["is_default"]):
-        df = get_cleaned_data()
-    elif row.get("raw_blob"):
-        # Rehydrate dataset cleanly after ephemeral filesystem reset (e.g. Render restart)
-        blob_bytes = bytes(row["raw_blob"])
-        raw_df = read_uploaded_dataframe(row.get("raw_filename") or row["filename"], blob_bytes)
-        del blob_bytes
-        df, _ = adapt_dataframe(raw_df, mutate_in_place=True)
-        del raw_df
+        for int_col, dtype_str in (("Year", "int16"), ("Month", "int8"), ("Day", "int8"), ("Hour", "int8")):
+            if int_col in df.columns:
+                df[int_col] = df[int_col].astype(dtype_str)
         gc.collect()
-        rfm = train_customer_segmentation(df, save_artifacts=False)
-        try:
-            rules = generate_market_basket_rules(df, save_artifacts=False)
-        except Exception:
-            rules = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
-        daily = prepare_daily_sales(df)
+
+        if not os.path.exists(cleaned_path or "") and not is_default_ds:
+            rfm = train_customer_segmentation(df, save_artifacts=False)
+            try:
+                rules = generate_market_basket_rules(df, save_artifacts=False)
+            except Exception:
+                rules = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
+            daily = prepare_daily_sales(df)
+            entry = {
+                "metadata": meta,
+                "df": df,
+                "rfm": rfm,
+                "rules": rules,
+                "daily": daily
+            }
+            _cache_dataset_entry(dataset_id, entry)
+            return entry
+
+        if rfm_path and os.path.exists(rfm_path):
+            rfm = pd.read_csv(rfm_path, low_memory=False)
+        elif is_default_ds:
+            rfm = load_rfm_data(df)
+        else:
+            rfm = train_customer_segmentation(df, save_artifacts=False)
+
+        if rules_path and os.path.exists(rules_path):
+            rules = pd.read_csv(rules_path, low_memory=False)
+        elif is_default_ds:
+            rules = load_association_rules(df)
+        else:
+            try:
+                rules = generate_market_basket_rules(df, save_artifacts=False)
+            except Exception:
+                rules = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
+
+        if daily_path and os.path.exists(daily_path):
+            daily = pd.read_csv(daily_path, low_memory=False)
+            if 'Date' in daily.columns:
+                daily['Date'] = pd.to_datetime(daily['Date'])
+        else:
+            daily = prepare_daily_sales(df)
+
         entry = {
             "metadata": meta,
             "df": df,
@@ -255,45 +324,6 @@ def load_dataset_from_storage(dataset_id: str, user_id: int) -> Optional[dict]:
         }
         _cache_dataset_entry(dataset_id, entry)
         return entry
-    else:
-        return None
-
-    rfm_path = row["rfm_path"]
-    if rfm_path and os.path.exists(rfm_path):
-        rfm = pd.read_csv(rfm_path)
-    elif bool(row["is_default"]):
-        rfm = load_rfm_data(df)
-    else:
-        rfm = train_customer_segmentation(df, save_artifacts=False)
-
-    rules_path = row["rules_path"]
-    if rules_path and os.path.exists(rules_path):
-        rules = pd.read_csv(rules_path)
-    elif bool(row["is_default"]):
-        rules = load_association_rules(df)
-    else:
-        try:
-            rules = generate_market_basket_rules(df, save_artifacts=False)
-        except Exception:
-            rules = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
-
-    daily_path = row["daily_path"]
-    if daily_path and os.path.exists(daily_path):
-        daily = pd.read_csv(daily_path)
-        if 'Date' in daily.columns:
-            daily['Date'] = pd.to_datetime(daily['Date'])
-    else:
-        daily = prepare_daily_sales(df)
-
-    entry = {
-        "metadata": meta,
-        "df": df,
-        "rfm": rfm,
-        "rules": rules,
-        "daily": daily
-    }
-    _cache_dataset_entry(dataset_id, entry)
-    return entry
 
 
 def get_active_data(user_id: int) -> Optional[dict]:
@@ -304,15 +334,16 @@ def get_active_data(user_id: int) -> Optional[dict]:
 
     active_id = active_row["dataset_id"]
 
-    if active_id == "default":
-        init_default_dataset()
-        return DATA_CACHE["datasets_registry"].get("default")
+    with _ACTIVE_DATA_LOCK:
+        if active_id == "default":
+            init_default_dataset()
+            return DATA_CACHE["datasets_registry"].get("default")
 
-    cached = DATA_CACHE["datasets_registry"].get(active_id)
-    if cached and cached.get("metadata", {}).get("user_id") == user_id:
-        return cached
+        cached = DATA_CACHE["datasets_registry"].get(active_id)
+        if cached and cached.get("metadata", {}).get("user_id") == user_id:
+            return cached
 
-    return load_dataset_from_storage(active_id, user_id)
+        return load_dataset_from_storage(active_id, user_id)
 
 
 @app.on_event("startup")
@@ -675,7 +706,7 @@ def _process_uploaded_dataset_sync(user_id: int, dataset_id: str, safe_name: str
         rules_path = os.path.join(ds_dir, "rules.csv")
         daily_path = os.path.join(ds_dir, "daily.csv")
 
-        cleaned_df.to_csv(cleaned_path, index=False)
+        cleaned_df.to_csv(cleaned_path, index=False, chunksize=50000)
         rfm_df.to_csv(rfm_path, index=False)
         rules_df.to_csv(rules_path, index=False)
         daily_df.to_csv(daily_path, index=False)
@@ -699,10 +730,21 @@ def _process_uploaded_dataset_sync(user_id: int, dataset_id: str, safe_name: str
         }
 
         raw_blob = None
+        blob_name = safe_name
         raw_size = os.path.getsize(raw_path) if os.path.exists(raw_path) else 0
         if 0 < raw_size <= 5 * 1024 * 1024:
             with open(raw_path, "rb") as rf:
                 raw_blob = rf.read()
+        elif os.path.exists(cleaned_path):
+            # Persist gzip-compressed cleaned CSV (typically ~5-7MB even for 500k+ rows) for ephemeral restarts
+            gz_buf = io.BytesIO()
+            with open(cleaned_path, "rb") as cf, gzip.GzipFile(fileobj=gz_buf, mode="wb", compresslevel=5) as gz_f:
+                shutil.copyfileobj(cf, gz_f, length=1024 * 1024)
+            gz_bytes = gz_buf.getvalue()
+            if len(gz_bytes) <= 12 * 1024 * 1024:
+                raw_blob = gz_bytes
+                blob_name = "__cleaned__.csv.gz"
+            del gz_bytes, gz_buf
 
         database.save_dataset_record(metadata, {
             "cleaned_path": cleaned_path,
@@ -710,7 +752,7 @@ def _process_uploaded_dataset_sync(user_id: int, dataset_id: str, safe_name: str
             "rules_path": rules_path,
             "daily_path": daily_path,
             "raw_blob": raw_blob,
-            "raw_filename": safe_name
+            "raw_filename": blob_name
         }, set_active=True)
 
         del raw_blob
