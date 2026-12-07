@@ -8,6 +8,8 @@ import json
 import time
 import uuid
 import shutil
+import ctypes
+import subprocess
 import threading
 import datetime
 import warnings
@@ -31,7 +33,7 @@ from utils.segmentation import calculate_rfm, train_customer_segmentation, load_
 from utils.market_basket import load_association_rules, recommend_products, generate_market_basket_rules
 from utils.sales_prediction import prepare_daily_sales, train_sales_forecaster, forecast_future_sales
 from utils.rag_assistant import RAGAssistant
-from utils.schema_adapter import read_uploaded_dataframe, adapt_dataframe, read_and_adapt_dataframe, read_csv_low_memory
+from utils.schema_adapter import read_uploaded_dataframe, adapt_dataframe, stream_adapt_and_export_csv, read_csv_low_memory
 import database
 
 EXPOSE_API_DOCS = os.getenv("EXPOSE_API_DOCS", "false").strip().lower() == "true"
@@ -70,6 +72,15 @@ DATA_CACHE = {
 }
 MAX_CACHED_DATASETS = 1
 _ACTIVE_DATA_LOCK = threading.RLock()
+_INGEST_LOCK = threading.Lock()
+
+
+def _malloc_trim():
+    """Return freed heap arenas to Linux OS kernel so container cgroup RSS drops immediately."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def _cache_dataset_entry(dataset_id: str, entry: dict):
@@ -244,6 +255,7 @@ def load_dataset_from_storage(dataset_id: str, user_id: int) -> Optional[dict]:
             DATA_CACHE["datasets_registry"].clear()
             RAG_ASSISTANTS_BY_DATASET.clear()
             gc.collect()
+            _malloc_trim()
 
         if cleaned_path and os.path.exists(cleaned_path):
             df = read_csv_low_memory(cleaned_path)
@@ -675,114 +687,124 @@ def _prune_old_upload_jobs():
 
 
 def _process_uploaded_dataset_sync(user_id: int, dataset_id: str, safe_name: str, raw_path: str) -> dict:
-    """Execute dataset parsing, schema adaptation, analytics, and persistence with low peak RAM."""
+    """Stream-parse, clean, analyze, and persist uploaded dataset in-process with bounded chunk RAM."""
     ds_dir = os.path.dirname(raw_path)
-
-    # Free any previously cached dataset and RAG index before parsing a new large upload
-    DATA_CACHE["datasets_registry"].clear()
-    RAG_ASSISTANTS_BY_DATASET.clear()
-    gc.collect()
+    cleaned_path = os.path.join(ds_dir, "cleaned.csv")
+    rfm_path = os.path.join(ds_dir, "rfm.csv")
+    rules_path = os.path.join(ds_dir, "rules.csv")
+    daily_path = os.path.join(ds_dir, "daily.csv")
 
     try:
-        try:
-            raw_row_count, cleaned_df, schema_mapping = read_and_adapt_dataframe(safe_name, raw_path)
-        except ValueError as ve:
-            raise HTTPException(status_code=400, detail=str(ve))
-        gc.collect()
-        print(f"📥 Processed uploaded dataset for user {user_id}: {safe_name} ({raw_row_count:,} raw -> {len(cleaned_df):,} clean rows)...")
+        with _INGEST_LOCK:
+            # Free prior caches & Linux heap arenas before streaming ingestion
+            DATA_CACHE["datasets_registry"].clear()
+            RAG_ASSISTANTS_BY_DATASET.clear()
+            gc.collect()
+            _malloc_trim()
 
-        rfm_df = train_customer_segmentation(cleaned_df, save_artifacts=False)
+            try:
+                raw_row_count, schema_mapping = stream_adapt_and_export_csv(safe_name, raw_path, cleaned_path)
+            except ValueError as ve:
+                raise HTTPException(status_code=400, detail=str(ve))
 
-        try:
-            rules_df = generate_market_basket_rules(cleaned_df, save_artifacts=False)
-        except Exception as ex:
-            print(f"Warning mining rules: {ex}")
-            rules_df = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
+            gc.collect()
+            _malloc_trim()
 
-        daily_df = prepare_daily_sales(cleaned_df)
+            # Load compact deduplicated cleaned DataFrame once parser/adapter memory is 100% freed
+            cleaned_df = read_csv_low_memory(cleaned_path)
+            if 'InvoiceDate' in cleaned_df.columns:
+                cleaned_df['InvoiceDate'] = pd.to_datetime(cleaned_df['InvoiceDate'])
+            for int_col, dtype_str in (("Year", "int16"), ("Month", "int8"), ("Day", "int8"), ("Hour", "int8")):
+                if int_col in cleaned_df.columns:
+                    cleaned_df[int_col] = cleaned_df[int_col].astype(dtype_str)
+            gc.collect()
 
-        cleaned_path = os.path.join(ds_dir, "cleaned.csv")
-        rfm_path = os.path.join(ds_dir, "rfm.csv")
-        rules_path = os.path.join(ds_dir, "rules.csv")
-        daily_path = os.path.join(ds_dir, "daily.csv")
+            print(f"📥 Processed uploaded dataset for user {user_id}: {safe_name} ({raw_row_count:,} raw -> {len(cleaned_df):,} clean rows)...")
 
-        cleaned_df.to_csv(cleaned_path, index=False, chunksize=50000)
-        rfm_df.to_csv(rfm_path, index=False)
-        rules_df.to_csv(rules_path, index=False)
-        daily_df.to_csv(daily_path, index=False)
+            rfm_df = train_customer_segmentation(cleaned_df, save_artifacts=False)
+            try:
+                rules_df = generate_market_basket_rules(cleaned_df, save_artifacts=False)
+            except Exception as ex:
+                print(f"Warning mining rules: {ex}")
+                rules_df = pd.DataFrame(columns=['antecedents', 'consequents', 'support', 'confidence', 'lift'])
+            daily_df = prepare_daily_sales(cleaned_df)
 
-        upload_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        metadata = {
-            "dataset_id": dataset_id,
-            "user_id": user_id,
-            "filename": safe_name,
-            "file_path": raw_path,
-            "upload_time": upload_time,
-            "raw_rows": raw_row_count,
-            "cleaned_rows": len(cleaned_df),
-            "total_revenue": round(float(cleaned_df['TotalPrice'].sum()), 2),
-            "total_customers": int(cleaned_df['CustomerID'].nunique()),
-            "total_products": int(cleaned_df['Description'].nunique()),
-            "mined_rules": len(rules_df),
-            "schema_mapping": schema_mapping,
-            "is_default": False,
-            "is_active": True
-        }
+            rfm_df.to_csv(rfm_path, index=False)
+            rules_df.to_csv(rules_path, index=False)
+            daily_df.to_csv(daily_path, index=False)
 
-        raw_blob = None
-        blob_name = safe_name
-        raw_size = os.path.getsize(raw_path) if os.path.exists(raw_path) else 0
-        if 0 < raw_size <= 5 * 1024 * 1024:
-            with open(raw_path, "rb") as rf:
-                raw_blob = rf.read()
-        elif os.path.exists(cleaned_path):
-            # Persist gzip-compressed cleaned CSV (typically ~5-7MB even for 500k+ rows) for ephemeral restarts
-            gz_buf = io.BytesIO()
-            with open(cleaned_path, "rb") as cf, gzip.GzipFile(fileobj=gz_buf, mode="wb", compresslevel=5) as gz_f:
-                shutil.copyfileobj(cf, gz_f, length=1024 * 1024)
-            gz_bytes = gz_buf.getvalue()
-            if len(gz_bytes) <= 12 * 1024 * 1024:
-                raw_blob = gz_bytes
-                blob_name = "__cleaned__.csv.gz"
-            del gz_bytes, gz_buf
+            upload_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            metadata = {
+                "dataset_id": dataset_id,
+                "user_id": user_id,
+                "filename": safe_name,
+                "file_path": raw_path,
+                "upload_time": upload_time,
+                "raw_rows": raw_row_count,
+                "cleaned_rows": len(cleaned_df),
+                "total_revenue": round(float(cleaned_df['TotalPrice'].sum()), 2),
+                "total_customers": int(cleaned_df['CustomerID'].nunique()),
+                "total_products": int(cleaned_df['Description'].nunique()),
+                "mined_rules": len(rules_df),
+                "schema_mapping": schema_mapping,
+                "is_default": False,
+                "is_active": True
+            }
 
-        database.save_dataset_record(metadata, {
-            "cleaned_path": cleaned_path,
-            "rfm_path": rfm_path,
-            "rules_path": rules_path,
-            "daily_path": daily_path,
-            "raw_blob": raw_blob,
-            "raw_filename": blob_name
-        }, set_active=True)
+            raw_blob = None
+            blob_name = safe_name
+            raw_size = os.path.getsize(raw_path) if os.path.exists(raw_path) else 0
+            if 0 < raw_size <= 5 * 1024 * 1024:
+                with open(raw_path, "rb") as rf:
+                    raw_blob = rf.read()
+            elif os.path.exists(cleaned_path):
+                gz_buf = io.BytesIO()
+                with open(cleaned_path, "rb") as cf, gzip.GzipFile(fileobj=gz_buf, mode="wb", compresslevel=5) as gz_f:
+                    shutil.copyfileobj(cf, gz_f, length=1024 * 1024)
+                gz_bytes = gz_buf.getvalue()
+                if len(gz_bytes) <= 12 * 1024 * 1024:
+                    raw_blob = gz_bytes
+                    blob_name = "__cleaned__.csv.gz"
+                del gz_bytes, gz_buf
 
-        del raw_blob
-        gc.collect()
+            database.save_dataset_record(metadata, {
+                "cleaned_path": cleaned_path,
+                "rfm_path": rfm_path,
+                "rules_path": rules_path,
+                "daily_path": daily_path,
+                "raw_blob": raw_blob,
+                "raw_filename": blob_name
+            }, set_active=True)
 
-        _cache_dataset_entry(dataset_id, {
-            "metadata": metadata,
-            "df": cleaned_df,
-            "rfm": rfm_df,
-            "rules": rules_df,
-            "daily": daily_df
-        })
+            del raw_blob
+            gc.collect()
+            _malloc_trim()
 
-        try:
-            assistant = get_dataset_rag_assistant(dataset_id)
-            assistant.build_knowledge_base(
-                cleaned_df,
-                rules_df,
-                rfm_df,
-                dataset_name=metadata.get("filename", "Active Dataset"),
-                save_to_disk=False
-            )
-        except Exception as ex:
-            print(f"RAG rebuild warning on upload: {ex}")
+            _cache_dataset_entry(dataset_id, {
+                "metadata": metadata,
+                "df": cleaned_df,
+                "rfm": rfm_df,
+                "rules": rules_df,
+                "daily": daily_df
+            })
 
-        return {
-            "success": True,
-            "dataset_id": dataset_id,
-            "metadata": metadata
-        }
+            try:
+                assistant = get_dataset_rag_assistant(dataset_id)
+                assistant.build_knowledge_base(
+                    cleaned_df,
+                    rules_df,
+                    rfm_df,
+                    dataset_name=metadata.get("filename", "Active Dataset"),
+                    save_to_disk=False
+                )
+            except Exception as ex:
+                print(f"RAG rebuild warning on upload: {ex}")
+
+            return {
+                "success": True,
+                "dataset_id": dataset_id,
+                "metadata": metadata
+            }
     except Exception:
         shutil.rmtree(ds_dir, ignore_errors=True)
         raise
@@ -987,9 +1009,9 @@ def api_monthly_revenue(country: Optional[str] = Query(None), current_user: dict
     countries_list = [country] if country and country != "All" else ["All"]
     df_filtered = filter_data(df, countries=countries_list)
 
-    df_temp = df_filtered.copy()
-    df_temp['YearMonth'] = df_temp['InvoiceDate'].dt.to_period('M').astype(str)
-    monthly = df_temp.groupby('YearMonth')['TotalPrice'].sum().reset_index()
+    monthly_s = df_filtered['TotalPrice'].groupby(df_filtered['InvoiceDate'].dt.to_period('M')).sum().sort_index()
+    monthly = monthly_s.reset_index()
+    monthly['InvoiceDate'] = monthly['InvoiceDate'].astype(str)
     monthly.columns = ['YearMonth', 'Revenue']
     monthly['Revenue'] = monthly['Revenue'].round(2)
 
@@ -1006,9 +1028,9 @@ def api_daily_sales(country: Optional[str] = Query(None), current_user: dict = D
     countries_list = [country] if country and country != "All" else ["All"]
     df_filtered = filter_data(df, countries=countries_list)
 
-    df_temp = df_filtered.copy()
-    df_temp['Date'] = df_temp['InvoiceDate'].dt.date.astype(str)
-    daily = df_temp.groupby('Date')['TotalPrice'].sum().reset_index()
+    daily_s = df_filtered['TotalPrice'].groupby(df_filtered['InvoiceDate'].dt.date).sum().sort_index()
+    daily = daily_s.reset_index()
+    daily['InvoiceDate'] = daily['InvoiceDate'].astype(str)
     daily.columns = ['Date', 'Revenue']
     daily['Revenue'] = daily['Revenue'].round(2)
 
@@ -1077,12 +1099,11 @@ def api_weekday_hour(current_user: dict = Depends(get_current_user)):
     df = active_data["df"]
 
     weekday_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
-    df_temp = df.copy()
-    weekday_df = df_temp.groupby('Weekday')['TotalPrice'].sum().reindex(weekday_order).dropna().reset_index()
+    weekday_df = df.groupby('Weekday')['TotalPrice'].sum().reindex(weekday_order).dropna().reset_index()
     weekday_df.columns = ['Weekday', 'Revenue']
     weekday_df['Revenue'] = weekday_df['Revenue'].round(2)
 
-    hourly_df = df_temp.groupby('Hour')['TotalPrice'].sum().reset_index()
+    hourly_df = df.groupby('Hour')['TotalPrice'].sum().reset_index()
     hourly_df.columns = ['Hour', 'Revenue']
     hourly_df['Hour'] = hourly_df['Hour'].astype(str) + ":00"
     hourly_df['Revenue'] = hourly_df['Revenue'].round(2)

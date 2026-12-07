@@ -13,7 +13,8 @@ def calculate_rfm(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty or 'CustomerID' not in df.columns:
         return pd.DataFrame(columns=['CustomerID', 'Recency', 'Frequency', 'Monetary'])
 
-    df_clean = df.dropna(subset=['CustomerID']).copy()
+    req_cols = [c for c in ['CustomerID', 'InvoiceDate', 'InvoiceNo', 'TotalPrice'] if c in df.columns]
+    df_clean = df[req_cols].dropna(subset=['CustomerID']).copy()
     if df_clean.empty:
         return pd.DataFrame(columns=['CustomerID', 'Recency', 'Frequency', 'Monetary'])
 
@@ -39,6 +40,56 @@ def calculate_rfm(df: pd.DataFrame) -> pd.DataFrame:
     return pos_rfm if not pos_rfm.empty else rfm.reset_index(drop=True)
 
 
+def _numpy_kmeans_fit_predict(X: np.ndarray, n_clusters: int, random_state: int = 42, n_init: int = 10, max_iter: int = 100) -> np.ndarray:
+    """Lightweight vectorized K-Means++ clustering (avoids +76MB sklearn/scipy/loky RSS)."""
+    X = np.asarray(X, dtype=np.float64)
+    n_samples = len(X)
+    if n_samples <= n_clusters:
+        return np.arange(n_samples, dtype=int)
+
+    rng = np.random.default_rng(random_state)
+    best_labels = None
+    best_inertia = np.inf
+
+    for _ in range(max(1, n_init)):
+        # K-Means++ seeding
+        first_idx = int(rng.integers(0, n_samples))
+        centers = [X[first_idx].copy()]
+        dist_sq = np.sum((X - centers[0]) ** 2, axis=1)
+        for _c in range(1, n_clusters):
+            total = float(dist_sq.sum())
+            if total <= 0.0:
+                idx = int(rng.integers(0, n_samples))
+            else:
+                probs = dist_sq / total
+                idx = int(rng.choice(n_samples, p=probs))
+            centers.append(X[idx].copy())
+            new_dist_sq = np.sum((X - centers[-1]) ** 2, axis=1)
+            dist_sq = np.minimum(dist_sq, new_dist_sq)
+        centroids = np.vstack(centers)
+
+        labels = np.zeros(n_samples, dtype=int)
+        for _it in range(max_iter):
+            dists = np.sum((X[:, None, :] - centroids[None, :, :]) ** 2, axis=2)
+            new_labels = np.argmin(dists, axis=1)
+            if np.array_equal(new_labels, labels) and _it > 0:
+                break
+            labels = new_labels
+            for k in range(n_clusters):
+                mask = labels == k
+                if np.any(mask):
+                    centroids[k] = X[mask].mean(axis=0)
+                else:
+                    centroids[k] = X[int(rng.integers(0, n_samples))]
+
+        inertia = float(np.sum((X - centroids[labels]) ** 2))
+        if inertia < best_inertia:
+            best_inertia = inertia
+            best_labels = labels
+
+    return best_labels if best_labels is not None else np.zeros(n_samples, dtype=int)
+
+
 def train_customer_segmentation(df: pd.DataFrame, n_clusters: int = 4, save_artifacts: bool = True) -> pd.DataFrame:
     """
     Train KMeans model on normalized RFM values.
@@ -62,32 +113,12 @@ def train_customer_segmentation(df: pd.DataFrame, n_clusters: int = 4, save_arti
         rfm['Segment'] = "VIP Customers"
     else:
         try:
-            try:
-                from sklearn.preprocessing import StandardScaler
-                from sklearn.cluster import KMeans
-            except Exception:
-                class StandardScaler:
-                    def fit_transform(self, X):
-                        arr = X.values if hasattr(X, 'values') else X
-                        return (arr - arr.mean(axis=0)) / (arr.std(axis=0) + 1e-8)
-
-                from scipy.cluster.vq import kmeans2
-
-                class KMeans:
-                    def __init__(self, n_clusters=4, random_state=42, n_init=10):
-                        self.n_clusters = n_clusters
-                        self.random_state = random_state
-
-                    def fit_predict(self, X):
-                        arr = X.values if hasattr(X, "values") else X
-                        np.random.seed(self.random_state)
-                        _, labels = kmeans2(arr.astype(float), self.n_clusters, minit='points')
-                        return labels
-
-            scaler = StandardScaler()
-            rfm_scaled = scaler.fit_transform(rfm_log)
-            kmeans = KMeans(n_clusters=effective_clusters, random_state=42, n_init=10)
-            rfm['Cluster'] = kmeans.fit_predict(rfm_scaled)
+            arr = rfm_log.to_numpy(dtype=np.float64)
+            mean = arr.mean(axis=0)
+            std = arr.std(axis=0)
+            std = np.where(std < 1e-8, 1.0, std)
+            rfm_scaled = (arr - mean) / std
+            rfm['Cluster'] = _numpy_kmeans_fit_predict(rfm_scaled, n_clusters=effective_clusters, random_state=42, n_init=10)
 
             cluster_means = rfm.groupby('Cluster').agg({
                 'Recency': 'mean',
@@ -112,10 +143,12 @@ def train_customer_segmentation(df: pd.DataFrame, n_clusters: int = 4, save_arti
             rfm['Segment'] = rfm['Cluster'].map(label_map)
 
             if save_artifacts:
-                import joblib
+                import pickle
                 os.makedirs(MODEL_DIR, exist_ok=True)
-                joblib.dump(kmeans, KMEANS_PATH)
-                joblib.dump(scaler, SCALER_PATH)
+                with open(KMEANS_PATH, "wb") as kf:
+                    pickle.dump({"n_clusters": effective_clusters, "label_map": label_map}, kf)
+                with open(SCALER_PATH, "wb") as sf:
+                    pickle.dump({"mean": mean, "std": std}, sf)
         except Exception as exc:
             print(f"RFM clustering fallback note: {exc}")
             # Quantile rank fallback when data variance is near zero

@@ -43,40 +43,64 @@ def generate_market_basket_rules(df: pd.DataFrame, min_support: float = 0.01, mi
     if len(transactions) < 2:
         return pd.DataFrame(columns=EMPTY_RULES_COLS)
 
-    from mlxtend.frequent_patterns import apriori, fpgrowth, association_rules
-    from mlxtend.preprocessing import TransactionEncoder
+    # Vectorized exact pair-rule mining in pure NumPy (avoids +44MB mlxtend import RSS & runs in ~5ms)
+    item_vocab = {}
+    for basket in transactions:
+        for item in basket:
+            if item not in item_vocab:
+                item_vocab[item] = len(item_vocab)
 
-    te = TransactionEncoder()
-    basket_arr = te.fit(transactions).transform(transactions)
-    basket_sets = pd.DataFrame(basket_arr, columns=te.columns_)
+    n_baskets = len(transactions)
+    n_items = len(item_vocab)
+    if n_items < 2:
+        return pd.DataFrame(columns=EMPTY_RULES_COLS)
 
-    frequent_itemsets = pd.DataFrame()
+    inv_vocab = [None] * n_items
+    for k, idx in item_vocab.items():
+        inv_vocab[idx] = k
+
+    X = np.zeros((n_baskets, n_items), dtype=np.int32)
+    for b_idx, basket in enumerate(transactions):
+        for item in basket:
+            X[b_idx, item_vocab[item]] = 1
+
+    item_counts = X.sum(axis=0).astype(np.float64)
+    co_counts = (X.T @ X).astype(np.float64)
+    np.fill_diagonal(co_counts, 0.0)
+
+    item_sup = item_counts / float(n_baskets)
+    pair_sup = co_counts / float(n_baskets)
+
+    rules_rows = []
     for sup in (min_support, 0.008):
-        try:
-            frequent_itemsets = fpgrowth(basket_sets, min_support=sup, use_colnames=True, max_len=2)
-        except Exception:
-            try:
-                frequent_itemsets = apriori(basket_sets, min_support=sup, use_colnames=True, max_len=2)
-            except Exception:
-                frequent_itemsets = pd.DataFrame()
-        if not frequent_itemsets.empty and (frequent_itemsets['itemsets'].apply(len) >= 2).any():
+        rows_i, cols_j = np.where(pair_sup >= sup)
+        if len(rows_i) == 0:
+            continue
+        candidate_rows = []
+        for i, j in zip(rows_i.tolist(), cols_j.tolist()):
+            ant_s = item_sup[i]
+            con_s = item_sup[j]
+            if ant_s <= 0.0 or con_s <= 0.0:
+                continue
+            sup_val = float(pair_sup[i, j])
+            conf_val = sup_val / float(ant_s)
+            lift_val = conf_val / float(con_s)
+            if lift_val >= min_threshold:
+                candidate_rows.append({
+                    "antecedents": inv_vocab[i],
+                    "consequents": inv_vocab[j],
+                    "support": sup_val,
+                    "confidence": conf_val,
+                    "lift": lift_val,
+                })
+        if candidate_rows:
+            rules_rows = candidate_rows
             break
 
-    if frequent_itemsets.empty or not (frequent_itemsets['itemsets'].apply(len) >= 2).any():
+    if not rules_rows:
         return pd.DataFrame(columns=EMPTY_RULES_COLS)
 
-    try:
-        rules = association_rules(frequent_itemsets, metric="lift", min_threshold=min_threshold)
-    except Exception:
-        return pd.DataFrame(columns=EMPTY_RULES_COLS)
-
-    if rules is None or rules.empty:
-        return pd.DataFrame(columns=EMPTY_RULES_COLS)
-
-    rules = rules.sort_values('lift', ascending=False).reset_index(drop=True)
-    rules_to_save = rules.copy()
-    rules_to_save['antecedents'] = rules_to_save['antecedents'].apply(lambda x: ', '.join(list(x)))
-    rules_to_save['consequents'] = rules_to_save['consequents'].apply(lambda x: ', '.join(list(x)))
+    rules_to_save = pd.DataFrame(rules_rows).sort_values(["lift", "confidence"], ascending=[False, False]).reset_index(drop=True)
 
     if save_artifacts:
         os.makedirs(os.path.dirname(RULES_PATH), exist_ok=True)

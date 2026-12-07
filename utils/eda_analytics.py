@@ -20,14 +20,18 @@ def calculate_kpis(df: pd.DataFrame) -> dict:
 
 
 def filter_data(df: pd.DataFrame, countries: list = None, date_range: tuple = None) -> pd.DataFrame:
-    """Filter dataset by country selection and date range."""
-    filtered = df.copy()
-    if countries and "All" not in countries:
-        filtered = filtered[filtered['Country'].isin(countries)]
-    if date_range and len(date_range) == 2:
+    """Filter dataset by country selection and date range without unnecessary full-frame copies."""
+    has_country_filter = bool(countries and "All" not in countries)
+    has_date_filter = bool(date_range and len(date_range) == 2)
+    if not has_country_filter and not has_date_filter:
+        return df
+    mask = pd.Series(True, index=df.index)
+    if has_country_filter:
+        mask &= df['Country'].isin(countries)
+    if has_date_filter:
         start_date, end_date = pd.to_datetime(date_range[0]), pd.to_datetime(date_range[1])
-        filtered = filtered[(filtered['InvoiceDate'] >= start_date) & (filtered['InvoiceDate'] <= end_date)]
-    return filtered
+        mask &= (df['InvoiceDate'] >= start_date) & (df['InvoiceDate'] <= end_date)
+    return df.loc[mask]
 
 
 def fig_monthly_revenue(df: pd.DataFrame):

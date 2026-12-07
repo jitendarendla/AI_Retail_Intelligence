@@ -71,21 +71,56 @@ def read_uploaded_dataframe(filename: str, source: Union[bytes, str]) -> pd.Data
     is_path = isinstance(source, str)
 
     if lower.endswith(".xlsx") or lower.endswith(".xls"):
-        # 1. Try fast Rust calamine engine first when installed (cuts 541k .xlsx read from ~150s to ~3s on low-CPU hosts)
+        # 1. Try fast Rust calamine reader with immediate workbook release & chunked string-pooled slicing
         try:
-            target = source if is_path else io.BytesIO(source)
-            cal_book = pd.ExcelFile(target, engine="calamine")
-            for sheet_name in cal_book.sheet_names:
-                candidate = pd.read_excel(cal_book, sheet_name=sheet_name)
-                candidate.dropna(how="all", inplace=True)
-                candidate.dropna(axis=1, how="all", inplace=True)
-                if not candidate.empty:
-                    candidate.columns = [str(c).strip() for c in candidate.columns]
-                    for col_name in candidate.columns:
-                        if candidate[col_name].dtype == object:
-                            candidate[col_name] = _dedup_object_series(candidate[col_name])
+            from python_calamine import CalamineWorkbook
+            wb = CalamineWorkbook.from_path(source) if is_path else CalamineWorkbook.from_filelike(io.BytesIO(source))
+            sheet_names = list(wb.sheet_names)
+            for sheet_name in sheet_names:
+                rows = wb.get_sheet_by_name(sheet_name).to_python(skip_empty_area=True)
+                if not rows or len(rows) < 2:
+                    continue
+                del wb
+                gc.collect()
+
+                header_row = rows.pop(0)
+                headers = [
+                    str(h).strip() if h is not None and str(h).strip() else f"Column_{i + 1}"
+                    for i, h in enumerate(header_row)
+                ]
+                n_cols = len(headers)
+                chunk_size = 35000
+                chunks = []
+                str_pool: Dict[str, str] = {}
+                while rows:
+                    slice_rows = rows[:chunk_size]
+                    del rows[:chunk_size]
+                    batch = []
+                    for r in slice_rows:
+                        if any(v is not None for v in r):
+                            if len(r) != n_cols:
+                                r = (list(r) + [None] * n_cols)[:n_cols]
+                            batch.append(
+                                tuple(str_pool.setdefault(v, v) if isinstance(v, str) else v for v in r)
+                            )
+                    del slice_rows
+                    if batch:
+                        chunks.append(pd.DataFrame(batch, columns=headers))
+                        batch.clear()
+                del rows
+                str_pool.clear()
+                if chunks:
+                    df = chunks[0] if len(chunks) == 1 else pd.concat(chunks, ignore_index=True)
+                    chunks.clear()
                     gc.collect()
-                    return candidate
+                    df.dropna(axis=1, how="all", inplace=True)
+                    if not df.empty:
+                        df.columns = [str(c).strip() for c in df.columns]
+                        return df
+            try:
+                del wb
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -336,6 +371,218 @@ def _pick_best_numeric_col(df: pd.DataFrame, exclude: set) -> Optional[str]:
             best_score = score
             best_col = col
     return best_col
+
+
+def _iter_raw_chunks(filename: str, path: str, chunk_size: int = 35000):
+    """Yield raw DataFrame chunks cleanly from disk without loading an entire large Excel/CSV file at once."""
+    lower = (filename or "").lower()
+
+    if lower.endswith(".xlsx") or lower.endswith(".xls"):
+        # 1. Fast Rust calamine reader with immediate workbook release & chunked string-pooled slicing
+        try:
+            from python_calamine import CalamineWorkbook
+            wb = CalamineWorkbook.from_path(path)
+            sheet_names = list(wb.sheet_names)
+            for sheet_name in sheet_names:
+                rows = wb.get_sheet_by_name(sheet_name).to_python(skip_empty_area=True)
+                if not rows or len(rows) < 2:
+                    continue
+                del wb
+                gc.collect()
+
+                header_row = rows.pop(0)
+                headers = [
+                    str(h).strip() if h is not None and str(h).strip() else f"Column_{i + 1}"
+                    for i, h in enumerate(header_row)
+                ]
+                n_cols = len(headers)
+                str_pool: Dict[str, str] = {}
+                while rows:
+                    slice_rows = rows[:chunk_size]
+                    del rows[:chunk_size]
+                    batch = []
+                    for r in slice_rows:
+                        if any(v is not None for v in r):
+                            if len(r) != n_cols:
+                                r = (list(r) + [None] * n_cols)[:n_cols]
+                            batch.append(
+                                tuple(str_pool.setdefault(v, v) if isinstance(v, str) else v for v in r)
+                            )
+                    del slice_rows
+                    if batch:
+                        chunk_df = pd.DataFrame(batch, columns=headers)
+                        batch.clear()
+                        chunk_df.columns = [str(c).strip() for c in chunk_df.columns]
+                        yield chunk_df
+                del rows
+                str_pool.clear()
+                return
+            try:
+                del wb
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+        # 2. Chunked openpyxl read_only streaming
+        if lower.endswith(".xlsx"):
+            try:
+                import openpyxl
+                wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+                try:
+                    for sheet_name in wb.sheetnames:
+                        ws = wb[sheet_name]
+                        rows_iter = ws.iter_rows(values_only=True)
+                        header_row = next(rows_iter, None)
+                        if not header_row:
+                            continue
+                        headers = [
+                            str(h).strip() if h is not None and str(h).strip() else f"Column_{i + 1}"
+                            for i, h in enumerate(header_row)
+                        ]
+                        str_pool = {}
+                        batch = []
+                        yielded = False
+                        for row in rows_iter:
+                            if any(v is not None for v in row):
+                                batch.append(
+                                    tuple(str_pool.setdefault(v, v) if isinstance(v, str) else v for v in row)
+                                )
+                                if len(batch) >= chunk_size:
+                                    yielded = True
+                                    chunk_df = pd.DataFrame(batch, columns=headers)
+                                    batch.clear()
+                                    chunk_df.columns = [str(c).strip() for c in chunk_df.columns]
+                                    yield chunk_df
+                        if batch:
+                            yielded = True
+                            chunk_df = pd.DataFrame(batch, columns=headers)
+                            batch.clear()
+                            chunk_df.columns = [str(c).strip() for c in chunk_df.columns]
+                            yield chunk_df
+                        str_pool.clear()
+                        if yielded:
+                            return
+                finally:
+                    wb.close()
+            except Exception:
+                pass
+
+        # 3. Legacy fallback (.xls)
+        yield read_uploaded_dataframe(filename, path)
+        return
+
+    if lower.endswith(".csv") or lower.endswith(".tsv") or lower.endswith(".txt"):
+        default_sep = "\t" if lower.endswith(".tsv") else ","
+        last_err = None
+        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
+            try:
+                probe = pd.read_csv(path, sep=default_sep, encoding=enc, nrows=5)
+                sep_to_use = default_sep
+                if probe.shape[1] == 1:
+                    probe_auto = pd.read_csv(path, sep=None, engine="python", encoding=enc, nrows=5)
+                    if probe_auto.shape[1] > 1:
+                        sep_to_use = None
+                csv_kwargs = {
+                    "sep": sep_to_use,
+                    "encoding": enc,
+                    "chunksize": chunk_size,
+                }
+                if sep_to_use is None:
+                    csv_kwargs["engine"] = "python"
+                else:
+                    csv_kwargs["low_memory"] = False
+                reader = pd.read_csv(path, **csv_kwargs)
+                str_pool = {}
+                for chunk in reader:
+                    chunk.dropna(how="all", inplace=True)
+                    if chunk.empty:
+                        continue
+                    chunk.columns = [str(c).strip() for c in chunk.columns]
+                    for col_name in chunk.columns:
+                        s = chunk[col_name]
+                        if s.dtype == object:
+                            arr = s.to_numpy(dtype=object, copy=True)
+                            for idx in range(len(arr)):
+                                v = arr[idx]
+                                if isinstance(v, str):
+                                    arr[idx] = str_pool.setdefault(v, v)
+                            chunk[col_name] = pd.Series(arr, index=s.index, dtype=object)
+                    yield chunk
+                str_pool.clear()
+                return
+            except Exception as exc:
+                last_err = exc
+                continue
+        if last_err:
+            raise ValueError(f"Could not parse tabular file: {last_err}")
+        raise ValueError("Uploaded file contains no usable rows.")
+
+    raise ValueError("Unsupported file format. Please upload a .csv, .tsv, .xlsx, or .xls file.")
+
+
+def stream_adapt_and_export_csv(filename: str, raw_path: str, cleaned_csv_path: str) -> Tuple[int, Dict[str, str]]:
+    """Stream raw Excel/CSV chunks directly to cleaned_csv_path with minimal peak RAM."""
+    raw_rows = 0
+    cleaned_rows = 0
+    mapping: Dict[str, str] = {}
+    seen_hashes: set = set()
+    all_cols: Optional[List[str]] = None
+    first_chunk = True
+
+    for raw_chunk in _iter_raw_chunks(filename, raw_path, chunk_size=35000):
+        raw_rows += len(raw_chunk)
+        if all_cols is None:
+            all_cols = list(raw_chunk.columns)
+        try:
+            cleaned_chunk, chunk_map = adapt_dataframe(raw_chunk, mutate_in_place=True)
+        except ValueError:
+            del raw_chunk
+            continue
+        del raw_chunk
+
+        if not mapping:
+            mapping = chunk_map
+
+        if first_chunk:
+            export_cols = list(cleaned_chunk.columns)
+        else:
+            for c in export_cols:
+                if c not in cleaned_chunk.columns:
+                    cleaned_chunk[c] = ""
+            cleaned_chunk = cleaned_chunk[export_cols]
+
+        # Global exact-row deduplication across chunks via 64-bit hashes
+        row_hashes = pd.util.hash_pandas_object(cleaned_chunk, index=False).tolist()
+        keep_mask = []
+        for h in row_hashes:
+            if h in seen_hashes:
+                keep_mask.append(False)
+            else:
+                seen_hashes.add(h)
+                keep_mask.append(True)
+        del row_hashes
+        if not all(keep_mask):
+            cleaned_chunk = cleaned_chunk.loc[keep_mask]
+        del keep_mask
+
+        if not cleaned_chunk.empty:
+            cleaned_rows += len(cleaned_chunk)
+            cleaned_chunk.to_csv(
+                cleaned_csv_path,
+                mode="w" if first_chunk else "a",
+                header=first_chunk,
+                index=False,
+            )
+            first_chunk = False
+        del cleaned_chunk
+        gc.collect()
+
+    seen_hashes.clear()
+    gc.collect()
+    if raw_rows == 0 or cleaned_rows == 0:
+        raise ValueError("Uploaded dataset contains no valid rows after removing empty lines.")
+    return raw_rows, mapping
 
 
 def read_and_adapt_dataframe(filename: str, source: Union[bytes, str]) -> Tuple[int, pd.DataFrame, Dict[str, str]]:

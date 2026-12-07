@@ -863,8 +863,7 @@ class RAGAssistant:
         if dates.empty:
             return None
 
-        temp = self.df.loc[dates.index].copy()
-        temp["_dt"] = dates
+        base = self.df if len(dates) == len(self.df) else self.df.loc[dates.index]
 
         # 1. Check specific month-year (e.g. 2011-11, Nov 2011, January)
         month_names = {
@@ -879,19 +878,20 @@ class RAGAssistant:
 
         if ym_match:
             yr, mo = int(ym_match.group(1)), int(ym_match.group(2))
-            sub = temp[(temp["_dt"].dt.year == yr) & (temp["_dt"].dt.month == mo)]
+            sub = base.loc[(dates.dt.year == yr) & (dates.dt.month == mo)]
             label = f"{yr}-{mo:02d}"
         elif found_month:
-            sub = temp[temp["_dt"].dt.month == found_month]
+            mask = dates.dt.month == found_month
             if year_match:
                 yr = int(year_match.group(1))
-                sub = sub[sub["_dt"].dt.year == yr]
+                mask = mask & (dates.dt.year == yr)
                 label = f"{pd.Timestamp(year=yr, month=found_month, day=1).strftime('%B %Y')}"
             else:
                 label = pd.Timestamp(year=2025, month=found_month, day=1).strftime("%B")
+            sub = base.loc[mask]
         elif year_match and "forecast" not in q_lower and "predict" not in q_lower:
             yr = int(year_match.group(1))
-            sub = temp[temp["_dt"].dt.year == yr]
+            sub = base.loc[dates.dt.year == yr]
             label = f"year {yr}"
         else:
             sub = None
@@ -915,7 +915,7 @@ class RAGAssistant:
         weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
         for wd in weekdays:
             if re.search(rf"\b{wd}\b", q_lower):
-                sub = temp[temp["_dt"].dt.day_name().str.lower() == wd]
+                sub = base.loc[dates.dt.day_name().str.lower() == wd]
                 if sub.empty:
                     return f"There are no transactions recorded on **{wd.title()}** in **{self.dataset_name}**."
                 return (
@@ -924,8 +924,8 @@ class RAGAssistant:
                 )
 
         if "weekend" in q_lower:
-            wknd = temp[temp["_dt"].dt.dayofweek >= 5]
-            wkdy = temp[temp["_dt"].dt.dayofweek < 5]
+            wknd = base.loc[dates.dt.dayofweek >= 5]
+            wkdy = base.loc[dates.dt.dayofweek < 5]
             return (
                 f"In **{self.dataset_name}**:\n\n"
                 f"- **Weekdays (Mon–Fri):** £{wkdy['TotalPrice'].sum():,.2f} across {int(wkdy['InvoiceNo'].nunique()):,} orders\n"
@@ -939,9 +939,9 @@ class RAGAssistant:
         ]):
             return None
 
-        monthly = temp.groupby(temp["_dt"].dt.to_period("M"))["TotalPrice"].sum()
-        weekday = temp.groupby(temp["_dt"].dt.day_name())["TotalPrice"].sum()
-        hourly = temp.groupby(temp["_dt"].dt.hour)["TotalPrice"].sum()
+        monthly = base["TotalPrice"].groupby(dates.dt.to_period("M")).sum()
+        weekday = base["TotalPrice"].groupby(dates.dt.day_name()).sum()
+        hourly = base["TotalPrice"].groupby(dates.dt.hour).sum()
 
         if any(k in q_lower for k in ["monthly", "every month", "each month", "by month"]):
             m_lines = [f"- **{str(m)}:** £{v:,.2f}" for m, v in monthly.tail(12).items()]
