@@ -2,18 +2,19 @@ import os
 import pandas as pd
 import numpy as np
 
-try:
-    from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-except Exception:
-    def mean_absolute_error(y_true, y_pred):
-        return float(np.mean(np.abs(np.array(y_true) - np.array(y_pred))))
-    def mean_squared_error(y_true, y_pred):
-        return float(np.mean((np.array(y_true) - np.array(y_pred)) ** 2))
-    def r2_score(y_true, y_pred):
-        y_true, y_pred = np.array(y_true), np.array(y_pred)
-        ss_res = np.sum((y_true - y_pred) ** 2)
-        ss_tot = np.sum((y_true - np.mean(y_true)) ** 2)
-        return float(1 - (ss_res / (ss_tot + 1e-8)))
+def mean_absolute_error(y_true, y_pred):
+    return float(np.mean(np.abs(np.asarray(y_true) - np.asarray(y_pred))))
+
+
+def mean_squared_error(y_true, y_pred):
+    return float(np.mean((np.asarray(y_true) - np.asarray(y_pred)) ** 2))
+
+
+def r2_score(y_true, y_pred):
+    y_true, y_pred = np.asarray(y_true), np.asarray(y_pred)
+    ss_res = np.sum((y_true - y_pred) ** 2)
+    ss_tot = np.sum((y_true - np.mean(y_true)) ** 2)
+    return float(1 - (ss_res / (ss_tot + 1e-8)))
 
 MODEL_DIR = "models"
 LSTM_MODEL_PATH = os.path.join(MODEL_DIR, "sales_forecast_lstm.pt")

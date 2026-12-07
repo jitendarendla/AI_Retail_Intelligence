@@ -1,45 +1,6 @@
 import os
 import pandas as pd
 import numpy as np
-try:
-    from sklearn.preprocessing import StandardScaler
-except Exception:
-    class StandardScaler:
-        def fit_transform(self, X):
-            if hasattr(X, 'values'):
-                X = X.values
-            return (X - X.mean(axis=0)) / (X.std(axis=0) + 1e-8)
-        def transform(self, X):
-            return self.fit_transform(X)
-
-try:
-    from sklearn.cluster import KMeans
-except Exception as e:
-    print(f"Notice: sklearn.cluster.KMeans DLL blocked by system policy ({e}). Using SciPy FallbackKMeans.")
-    from scipy.cluster.vq import kmeans2
-    
-    class KMeans:
-        def __init__(self, n_clusters=4, random_state=42, n_init=10):
-            self.n_clusters = n_clusters
-            self.random_state = random_state
-            self.cluster_centers_ = None
-            
-        def fit_predict(self, X):
-            if hasattr(X, "values"):
-                X = X.values
-            np.random.seed(self.random_state)
-            centroids, labels = kmeans2(X.astype(float), self.n_clusters, minit='points')
-            self.cluster_centers_ = centroids
-            return labels
-            
-        def predict(self, X):
-            if hasattr(X, "values"):
-                X = X.values
-            distances = np.linalg.norm(X[:, np.newaxis] - self.cluster_centers_, axis=2)
-            return np.argmin(distances, axis=1)
-import joblib
-import plotly.express as px
-import plotly.graph_objects as go
 
 MODEL_DIR = "models"
 KMEANS_PATH = os.path.join(MODEL_DIR, "kmeans_rfm.joblib")
@@ -101,6 +62,28 @@ def train_customer_segmentation(df: pd.DataFrame, n_clusters: int = 4, save_arti
         rfm['Segment'] = "VIP Customers"
     else:
         try:
+            try:
+                from sklearn.preprocessing import StandardScaler
+                from sklearn.cluster import KMeans
+            except Exception:
+                class StandardScaler:
+                    def fit_transform(self, X):
+                        arr = X.values if hasattr(X, 'values') else X
+                        return (arr - arr.mean(axis=0)) / (arr.std(axis=0) + 1e-8)
+
+                from scipy.cluster.vq import kmeans2
+
+                class KMeans:
+                    def __init__(self, n_clusters=4, random_state=42, n_init=10):
+                        self.n_clusters = n_clusters
+                        self.random_state = random_state
+
+                    def fit_predict(self, X):
+                        arr = X.values if hasattr(X, "values") else X
+                        np.random.seed(self.random_state)
+                        _, labels = kmeans2(arr.astype(float), self.n_clusters, minit='points')
+                        return labels
+
             scaler = StandardScaler()
             rfm_scaled = scaler.fit_transform(rfm_log)
             kmeans = KMeans(n_clusters=effective_clusters, random_state=42, n_init=10)
@@ -129,6 +112,7 @@ def train_customer_segmentation(df: pd.DataFrame, n_clusters: int = 4, save_arti
             rfm['Segment'] = rfm['Cluster'].map(label_map)
 
             if save_artifacts:
+                import joblib
                 os.makedirs(MODEL_DIR, exist_ok=True)
                 joblib.dump(kmeans, KMEANS_PATH)
                 joblib.dump(scaler, SCALER_PATH)
@@ -158,6 +142,7 @@ def load_rfm_data(df: pd.DataFrame = None) -> pd.DataFrame:
 
 def fig_rfm_3d_scatter(rfm_df: pd.DataFrame):
     """3D Interactive Scatter Plot of RFM Segments."""
+    import plotly.express as px
     fig = px.scatter_3d(
         rfm_df, x='Recency', y='Frequency', z='Monetary',
         color='Segment', hover_name='CustomerID',
@@ -177,6 +162,7 @@ def fig_rfm_3d_scatter(rfm_df: pd.DataFrame):
 
 def fig_segment_distribution(rfm_df: pd.DataFrame):
     """Pie chart of Customer Segments."""
+    import plotly.express as px
     seg_counts = rfm_df['Segment'].value_counts().reset_index()
     seg_counts.columns = ['Segment', 'Count']
     
@@ -198,6 +184,7 @@ def fig_segment_distribution(rfm_df: pd.DataFrame):
 
 def fig_segment_revenue(rfm_df: pd.DataFrame):
     """Total Monetary Revenue by Customer Segment."""
+    import plotly.express as px
     seg_rev = rfm_df.groupby('Segment')['Monetary'].sum().reset_index()
     
     fig = px.bar(

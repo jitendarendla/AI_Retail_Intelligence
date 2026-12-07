@@ -1,10 +1,6 @@
 import os
 import pandas as pd
 import numpy as np
-from mlxtend.frequent_patterns import apriori, fpgrowth, association_rules
-from mlxtend.preprocessing import TransactionEncoder
-import plotly.express as px
-import plotly.graph_objects as go
 
 RULES_PATH = os.path.join("data", "processed", "association_rules.csv")
 
@@ -46,6 +42,9 @@ def generate_market_basket_rules(df: pd.DataFrame, min_support: float = 0.01, mi
     transactions = [t for t in transactions if len(t) >= 2]
     if len(transactions) < 2:
         return pd.DataFrame(columns=EMPTY_RULES_COLS)
+
+    from mlxtend.frequent_patterns import apriori, fpgrowth, association_rules
+    from mlxtend.preprocessing import TransactionEncoder
 
     te = TransactionEncoder()
     basket_arr = te.fit(transactions).transform(transactions)
@@ -146,6 +145,7 @@ def recommend_products(product_name: str, rules_df: pd.DataFrame, top_n: int = 5
 
 def fig_association_rules_scatter(rules_df: pd.DataFrame, top_n: int = 50):
     """Scatter plot of Support vs Confidence vs Lift."""
+    import plotly.express as px
     df_top = rules_df.head(top_n).copy()
     
     fig = px.scatter(
@@ -161,6 +161,7 @@ def fig_association_rules_scatter(rules_df: pd.DataFrame, top_n: int = 50):
 
 def fig_top_lift_rules_bar(rules_df: pd.DataFrame, top_n: int = 15):
     """Bar chart of Top Association Rules by Lift."""
+    import plotly.express as px
     df_top = rules_df.head(top_n).copy()
     df_top['Rule'] = df_top['antecedents'] + " ➔ " + df_top['consequents']
     df_top = df_top.sort_values('lift', ascending=True)

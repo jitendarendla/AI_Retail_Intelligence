@@ -6,19 +6,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-# Optional vector/embedding imports handled gracefully
-try:
-    import faiss
-    FAISS_AVAILABLE = True
-except ImportError:
-    FAISS_AVAILABLE = False
-
-try:
-    from sentence_transformers import SentenceTransformer
-    ST_AVAILABLE = True
-except ImportError:
-    ST_AVAILABLE = False
-
 VECTOR_DIR = "vector_db"
 FAISS_INDEX_PATH = os.path.join(VECTOR_DIR, "faiss_index.bin")
 METADATA_PATH = os.path.join(VECTOR_DIR, "product_metadata.pkl")
@@ -90,12 +77,12 @@ class RAGAssistant:
     def _init_models(self):
         if self.initialized:
             return
-        if ST_AVAILABLE:
-            try:
-                self.st_model = SentenceTransformer(self.embedding_model_name)
-            except Exception as e:
-                print(f"Embedding model load notice: {e}")
-                self.st_model = None
+        try:
+            from sentence_transformers import SentenceTransformer
+            self.st_model = SentenceTransformer(self.embedding_model_name)
+        except Exception as e:
+            print(f"Embedding model load notice: {e}")
+            self.st_model = None
         self.initialized = True
 
     def bind_active_data(
@@ -201,9 +188,7 @@ class RAGAssistant:
         try:
             dates = pd.to_datetime(df["InvoiceDate"], errors="coerce").dropna()
             if not dates.empty:
-                temp = df.loc[dates.index].copy()
-                temp["_dt"] = dates
-                monthly = temp.groupby(temp["_dt"].dt.to_period("M"))["TotalPrice"].sum()
+                monthly = df.loc[dates.index, "TotalPrice"].groupby(dates.dt.to_period("M")).sum()
                 best_m = monthly.idxmax()
                 docs.append({
                     "topic": "time_trends",
@@ -224,8 +209,9 @@ class RAGAssistant:
         self._init_models()
         texts = [doc["content"] for doc in self.documents]
 
-        if self.st_model and FAISS_AVAILABLE and texts:
+        if self.st_model and texts:
             try:
+                import faiss
                 embeddings = self.st_model.encode(texts, convert_to_numpy=True)
                 dim = embeddings.shape[1]
                 self.index = faiss.IndexFlatL2(dim)
@@ -249,8 +235,9 @@ class RAGAssistant:
             with open(METADATA_PATH, "rb") as f:
                 self.documents = pickle.load(f)
 
-        if FAISS_AVAILABLE and os.path.exists(FAISS_INDEX_PATH):
+        if os.path.exists(FAISS_INDEX_PATH):
             try:
+                import faiss
                 self.index = faiss.read_index(FAISS_INDEX_PATH)
             except Exception as e:
                 print(f"Could not load FAISS index: {e}")

@@ -1,6 +1,8 @@
+import gc
 import io
+import os
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
@@ -10,18 +12,38 @@ def _norm_col(name: object) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(name).strip().lower()).strip("_")
 
 
-def read_uploaded_dataframe(filename: str, contents: bytes) -> pd.DataFrame:
-    """Read CSV, TSV, TXT, XLSX, or XLS bytes flexibly across encodings and delimiters."""
+def _dedup_object_series(s: pd.Series) -> pd.Series:
+    """Share identical Python objects across repeated object values (saves tens of MBs on repeated strings)."""
+    if s.dtype != object or len(s) < 5000:
+        return s
+    try:
+        codes, uniques = pd.factorize(s, sort=False)
+        if len(uniques) >= int(len(s) * 0.65):
+            return s
+        arr = np.empty(len(codes), dtype=object)
+        valid = codes >= 0
+        arr[valid] = uniques.to_numpy(dtype=object)[codes[valid]]
+        if not valid.all():
+            arr[~valid] = None
+        return pd.Series(arr, index=s.index, dtype=object)
+    except Exception:
+        return s
+
+
+def read_uploaded_dataframe(filename: str, source: Union[bytes, str]) -> pd.DataFrame:
+    """Read CSV, TSV, TXT, XLSX, or XLS from file path or bytes with bounded peak memory."""
     lower = (filename or "").lower()
+    is_path = isinstance(source, str)
 
     if lower.endswith(".xlsx") or lower.endswith(".xls"):
-        # Stream .xlsx with openpyxl read_only mode first to cut peak RAM & parse time drastically
+        # Stream .xlsx in bounded row chunks to avoid materializing hundreds of thousands of Python tuples at once
         if lower.endswith(".xlsx"):
             try:
                 import openpyxl
-                wb = openpyxl.load_workbook(io.BytesIO(contents), read_only=True, data_only=True)
+                target = source if is_path else io.BytesIO(source)
+                wb = openpyxl.load_workbook(target, read_only=True, data_only=True)
                 try:
-                    df = pd.DataFrame()
+                    chunk_size = 40000
                     for sheet_name in wb.sheetnames:
                         ws = wb[sheet_name]
                         rows_iter = ws.iter_rows(values_only=True)
@@ -32,10 +54,26 @@ def read_uploaded_dataframe(filename: str, contents: bytes) -> pd.DataFrame:
                             str(h).strip() if h is not None and str(h).strip() else f"Column_{i + 1}"
                             for i, h in enumerate(header_row)
                         ]
-                        data_rows = [r for r in rows_iter if any(v is not None for v in r)]
-                        if data_rows:
-                            df = pd.DataFrame(data_rows, columns=headers)
-                            df = df.dropna(axis=1, how="all")
+                        chunks = []
+                        batch = []
+                        str_pool: Dict[str, str] = {}
+                        for row in rows_iter:
+                            if any(v is not None for v in row):
+                                batch.append(
+                                    tuple(str_pool.setdefault(v, v) if isinstance(v, str) else v for v in row)
+                                )
+                                if len(batch) >= chunk_size:
+                                    chunks.append(pd.DataFrame(batch, columns=headers))
+                                    batch.clear()
+                        if batch:
+                            chunks.append(pd.DataFrame(batch, columns=headers))
+                            batch.clear()
+                        str_pool.clear()
+                        if chunks:
+                            df = chunks[0] if len(chunks) == 1 else pd.concat(chunks, ignore_index=True)
+                            chunks.clear()
+                            gc.collect()
+                            df.dropna(axis=1, how="all", inplace=True)
                             if not df.empty:
                                 df.columns = [str(c).strip() for c in df.columns]
                                 return df
@@ -44,7 +82,8 @@ def read_uploaded_dataframe(filename: str, contents: bytes) -> pd.DataFrame:
             except Exception:
                 pass
 
-        excel_file = pd.ExcelFile(io.BytesIO(contents))
+        target = source if is_path else io.BytesIO(source)
+        excel_file = pd.ExcelFile(target)
         df = pd.DataFrame()
         for sheet in excel_file.sheet_names:
             candidate = pd.read_excel(excel_file, sheet_name=sheet)
@@ -59,18 +98,18 @@ def read_uploaded_dataframe(filename: str, contents: bytes) -> pd.DataFrame:
 
     if lower.endswith(".csv") or lower.endswith(".tsv") or lower.endswith(".txt"):
         last_err = None
+        default_sep = "\t" if lower.endswith(".tsv") else ","
         for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
             try:
-                text = contents.decode(enc)
-                # First try standard comma CSV (or tab for .tsv)
-                default_sep = "\t" if lower.endswith(".tsv") else ","
-                df = pd.read_csv(io.StringIO(text), sep=default_sep)
+                csv_target = source if is_path else io.BytesIO(source)
+                df = pd.read_csv(csv_target, sep=default_sep, encoding=enc, low_memory=False)
                 if df.shape[1] == 1:
-                    # Try automatic delimiter sniffing for semicolon, tab, or pipe CSVs
-                    df_auto = pd.read_csv(io.StringIO(text), sep=None, engine="python")
+                    csv_target_auto = source if is_path else io.BytesIO(source)
+                    df_auto = pd.read_csv(csv_target_auto, sep=None, engine="python", encoding=enc)
                     if df_auto.shape[1] > 1:
                         df = df_auto
-                df = df.dropna(how="all").dropna(axis=1, how="all")
+                df.dropna(how="all", inplace=True)
+                df.dropna(axis=1, how="all", inplace=True)
                 if not df.empty:
                     df.columns = [str(c).strip() for c in df.columns]
                     return df
@@ -149,12 +188,50 @@ def _detect_datetime_column(df: pd.DataFrame, used_cols: set) -> Optional[str]:
 
 
 def _format_id_series(series: pd.Series) -> pd.Series:
-    """Vectorized clean formatting for numeric or alphanumeric identifiers."""
+    """Vectorized low-memory formatting for numeric or alphanumeric identifiers via unique mapping."""
+    if len(series) >= 5000:
+        try:
+            codes, uniques = pd.factorize(series, sort=False)
+            if len(uniques) < int(len(series) * 0.7):
+                u_s = uniques.to_series().fillna("").astype(str).str.strip()
+                u_s = u_s.str.replace(r"\.0+$", "", regex=True)
+                u_s = u_s.replace({"nan": "", "None": "", "NaT": "", "<NA>": ""})
+                u_arr = u_s.to_numpy(dtype=object)
+                arr = np.empty(len(codes), dtype=object)
+                valid = codes >= 0
+                arr[valid] = u_arr[codes[valid]]
+                if not valid.all():
+                    arr[~valid] = ""
+                return pd.Series(arr, index=series.index, dtype=object)
+        except Exception:
+            pass
+
     if pd.api.types.is_integer_dtype(series):
         return series.astype(str)
     s = series.where(series.notna(), "").astype(str).str.strip()
     s = s.str.replace(r"\.0+$", "", regex=True)
     return s.replace({"nan": "", "None": "", "NaT": "", "<NA>": ""})
+
+
+def _clean_text_series(series: pd.Series, fallback: str) -> pd.Series:
+    """Trim text series and replace empty/missing values via unique mapping to avoid temporary string copies."""
+    if len(series) >= 5000:
+        try:
+            codes, uniques = pd.factorize(series, sort=False)
+            if len(uniques) < int(len(series) * 0.7):
+                u_s = uniques.to_series().fillna(fallback).astype(str).str.strip()
+                u_s = u_s.replace({"": fallback, "nan": fallback, "None": fallback, "NaT": fallback, "<NA>": fallback})
+                u_arr = u_s.to_numpy(dtype=object)
+                arr = np.empty(len(codes), dtype=object)
+                valid = codes >= 0
+                arr[valid] = u_arr[codes[valid]]
+                if not valid.all():
+                    arr[~valid] = fallback
+                return pd.Series(arr, index=series.index, dtype=object)
+        except Exception:
+            pass
+    s = series.fillna(fallback).astype(str).str.strip()
+    return s.replace("", fallback)
 
 
 def _pick_best_categorical_col(df: pd.DataFrame, exclude: set) -> Optional[str]:
@@ -208,7 +285,15 @@ def _pick_best_numeric_col(df: pd.DataFrame, exclude: set) -> Optional[str]:
     return best_col
 
 
-def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]:
+def read_and_adapt_dataframe(filename: str, source: Union[bytes, str]) -> Tuple[int, pd.DataFrame, Dict[str, str]]:
+    """Read dataset from disk/bytes and adapt in-place without retaining a caller raw_df reference."""
+    df_holder = [read_uploaded_dataframe(filename, source)]
+    raw_rows = len(df_holder[0])
+    cleaned_df, mapping = adapt_dataframe(df_holder.pop(), mutate_in_place=True)
+    return raw_rows, cleaned_df, mapping
+
+
+def adapt_dataframe(raw_df: pd.DataFrame, mutate_in_place: bool = False) -> Tuple[pd.DataFrame, Dict[str, str]]:
     """
     Adapt any retail, e-commerce, sales, or general tabular dataset into the canonical
     analytics schema required by KPI, EDA, RFM, Market Basket, Forecasting, and RAG modules.
@@ -216,9 +301,14 @@ def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
     if raw_df is None or raw_df.empty:
         raise ValueError("Uploaded dataset is empty.")
 
-    df = raw_df.copy()
+    df = raw_df if mutate_in_place else raw_df.copy()
+    if mutate_in_place:
+        del raw_df
     df.columns = [str(c).strip() for c in df.columns]
-    df = df.dropna(how="all").drop_duplicates().reset_index(drop=True)
+    df.dropna(how="all", inplace=True)
+    df.drop_duplicates(inplace=True)
+    df.reset_index(drop=True, inplace=True)
+    gc.collect()
     if df.empty:
         raise ValueError("Uploaded dataset contains no valid rows after removing empty lines.")
 
@@ -249,8 +339,12 @@ def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
         # If there are valid dates, drop only invalid date rows when >= 20% rows parsed
         if parsed_dates.notna().any():
             valid_mask = parsed_dates.notna()
-            df = df.loc[valid_mask].copy()
-            df["InvoiceDate"] = parsed_dates.loc[valid_mask]
+            if valid_mask.all():
+                df["InvoiceDate"] = parsed_dates
+            else:
+                df = df.loc[valid_mask]
+                df["InvoiceDate"] = parsed_dates.loc[valid_mask]
+                gc.collect()
         else:
             date_col = None
 
@@ -373,7 +467,9 @@ def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
 
     positive_mask = (df["TotalPrice"] > 0) & (df["Quantity"] > 0)
     if positive_mask.any():
-        df = df.loc[positive_mask].copy()
+        if not positive_mask.all():
+            df = df.loc[positive_mask]
+            gc.collect()
     else:
         # Handle datasets where values may be zero or mixed signs
         df["TotalPrice"] = df["TotalPrice"].abs()
@@ -395,8 +491,7 @@ def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
             used.add(desc_col)
 
     if desc_col:
-        df["Description"] = df[desc_col].fillna("Unknown Item").astype(str).str.strip()
-        df.loc[df["Description"] == "", "Description"] = "Unknown Item"
+        df["Description"] = _clean_text_series(df[desc_col], "Unknown Item")
         mapping["Description"] = desc_col
     else:
         df["Description"] = [f"Record {i + 1}" for i in range(len(df))]
@@ -410,7 +505,7 @@ def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
     sku_col = _find_best_column(cols, norm_map, sku_aliases, used)
     if sku_col:
         used.add(sku_col)
-        df["StockCode"] = df[sku_col].fillna("SKU_UNKNOWN").astype(str).str.strip()
+        df["StockCode"] = _clean_text_series(df[sku_col], "SKU_UNKNOWN")
         mapping["StockCode"] = sku_col
     else:
         codes, _ = pd.factorize(df["Description"])
@@ -427,15 +522,15 @@ def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
     cust_col = _find_best_column(cols, norm_map, cust_aliases, used)
     if cust_col:
         used.add(cust_col)
-        formatted_cust = _format_id_series(df[cust_col])
-        formatted_cust = formatted_cust.replace("", "GUEST_USER")
-        df["CustomerID"] = formatted_cust
+        formatted_cust = _format_id_series(df[cust_col]).replace("", "GUEST_USER")
+        df["CustomerID"] = _dedup_object_series(formatted_cust)
+        del formatted_cust
         mapping["CustomerID"] = cust_col
     else:
         fallback_cust = _pick_best_categorical_col(df, used)
         if fallback_cust:
             used.add(fallback_cust)
-            df["CustomerID"] = _format_id_series(df[fallback_cust]).replace("", "GUEST_USER")
+            df["CustomerID"] = _dedup_object_series(_format_id_series(df[fallback_cust]).replace("", "GUEST_USER"))
             mapping["CustomerID"] = fallback_cust
         else:
             df["CustomerID"] = [f"CUST_{(i % max(1, min(len(df), 25))) + 1}" for i in range(len(df))]
@@ -450,12 +545,13 @@ def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
     inv_col = _find_best_column(cols, norm_map, inv_aliases, used)
     if inv_col:
         used.add(inv_col)
-        df["InvoiceNo"] = _format_id_series(df[inv_col]).replace("", "ORD_UNKNOWN")
+        df["InvoiceNo"] = _dedup_object_series(_format_id_series(df[inv_col]).replace("", "ORD_UNKNOWN"))
         # Remove UCI-style cancellation lines only when genuine non-cancelled rows remain
         if norm_map[inv_col].startswith("invoice"):
             non_cancel = ~df["InvoiceNo"].str.upper().str.startswith("C")
-            if non_cancel.any() and (~non_cancel).sum() < len(df):
-                df = df.loc[non_cancel].copy()
+            if non_cancel.any() and not non_cancel.all():
+                df = df.loc[non_cancel]
+                gc.collect()
         mapping["InvoiceNo"] = inv_col
     else:
         # Group rows sharing the same customer + date into a single transaction order
@@ -472,7 +568,7 @@ def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
     country_col = _find_best_column(cols, norm_map, country_aliases, used)
     if country_col:
         used.add(country_col)
-        df["Country"] = df[country_col].fillna("Unknown").astype(str).str.strip().replace("", "Unknown")
+        df["Country"] = _clean_text_series(df[country_col], "Unknown")
         mapping["Country"] = country_col
     else:
         df["Country"] = "Global"
@@ -480,11 +576,14 @@ def adapt_dataframe(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
 
     # 8. Derived Date Dimensions
     df["InvoiceDate"] = pd.to_datetime(df["InvoiceDate"], errors="coerce")
-    df = df.dropna(subset=["InvoiceDate"]).copy()
-    df["Year"] = df["InvoiceDate"].dt.year
-    df["Month"] = df["InvoiceDate"].dt.month
-    df["Day"] = df["InvoiceDate"].dt.day
-    df["Weekday"] = df["InvoiceDate"].dt.day_name()
-    df["Hour"] = df["InvoiceDate"].dt.hour
+    if df["InvoiceDate"].isna().any():
+        df.dropna(subset=["InvoiceDate"], inplace=True)
+    df["Year"] = df["InvoiceDate"].dt.year.astype("int16")
+    df["Month"] = df["InvoiceDate"].dt.month.astype("int8")
+    df["Day"] = df["InvoiceDate"].dt.day.astype("int8")
+    df["Weekday"] = _dedup_object_series(df["InvoiceDate"].dt.day_name())
+    df["Hour"] = df["InvoiceDate"].dt.hour.astype("int8")
 
-    return df.reset_index(drop=True), mapping
+    df.reset_index(drop=True, inplace=True)
+    gc.collect()
+    return df, mapping

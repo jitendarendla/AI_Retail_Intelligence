@@ -1,7 +1,5 @@
 import pandas as pd
 import numpy as np
-import plotly.express as px
-import plotly.graph_objects as go
 
 
 def calculate_kpis(df: pd.DataFrame) -> dict:
@@ -34,6 +32,7 @@ def filter_data(df: pd.DataFrame, countries: list = None, date_range: tuple = No
 
 def fig_monthly_revenue(df: pd.DataFrame):
     """Monthly Revenue Trend."""
+    import plotly.express as px
     df_temp = df.copy()
     df_temp['YearMonth'] = df_temp['InvoiceDate'].dt.to_period('M').astype(str)
     monthly = df_temp.groupby('YearMonth')['TotalPrice'].sum().reset_index()
@@ -52,6 +51,7 @@ def fig_monthly_revenue(df: pd.DataFrame):
 
 def fig_daily_sales(df: pd.DataFrame):
     """Daily Sales Trend."""
+    import plotly.express as px
     df_temp = df.copy()
     df_temp['Date'] = df_temp['InvoiceDate'].dt.date
     daily = df_temp.groupby('Date')['TotalPrice'].sum().reset_index()
@@ -68,6 +68,7 @@ def fig_daily_sales(df: pd.DataFrame):
 
 def fig_top_products(df: pd.DataFrame, top_n: int = 10):
     """Top N Products by Revenue."""
+    import plotly.express as px
     top_p = df.groupby(['Description'])['TotalPrice'].sum().reset_index()
     top_p = top_p.sort_values('TotalPrice', ascending=False).head(top_n)
     
@@ -83,6 +84,7 @@ def fig_top_products(df: pd.DataFrame, top_n: int = 10):
 
 def fig_top_customers(df: pd.DataFrame, top_n: int = 10):
     """Top N Customers by Revenue."""
+    import plotly.express as px
     top_c = df.groupby(['CustomerID'])['TotalPrice'].sum().reset_index()
     top_c['CustomerID'] = 'Cust #' + top_c['CustomerID'].astype(str)
     top_c = top_c.sort_values('TotalPrice', ascending=False).head(top_n)
@@ -99,6 +101,7 @@ def fig_top_customers(df: pd.DataFrame, top_n: int = 10):
 
 def fig_country_revenue(df: pd.DataFrame, top_n: int = 10):
     """Country-wise Revenue Distribution."""
+    import plotly.express as px
     country_df = df.groupby('Country')['TotalPrice'].sum().reset_index()
     country_df = country_df.sort_values('TotalPrice', ascending=False).head(top_n)
     
@@ -113,6 +116,7 @@ def fig_country_revenue(df: pd.DataFrame, top_n: int = 10):
 
 def fig_top_selling_countries(df: pd.DataFrame, top_n: int = 10):
     """Top Selling Countries Bar Chart (Excluding/Including UK)."""
+    import plotly.express as px
     country_df = df.groupby('Country')['TotalPrice'].sum().reset_index()
     country_df = country_df.sort_values('TotalPrice', ascending=False).head(top_n)
     
@@ -128,6 +132,7 @@ def fig_top_selling_countries(df: pd.DataFrame, top_n: int = 10):
 
 def fig_revenue_distribution(df: pd.DataFrame):
     """Revenue per Invoice Distribution."""
+    import plotly.express as px
     inv_rev = df.groupby('InvoiceNo')['TotalPrice'].sum().reset_index()
     # Limit to 99th percentile for clean visualization
     q99 = inv_rev['TotalPrice'].quantile(0.99)
@@ -145,6 +150,7 @@ def fig_revenue_distribution(df: pd.DataFrame):
 
 def fig_quantity_distribution(df: pd.DataFrame):
     """Quantity per Order Line Distribution."""
+    import plotly.express as px
     q99 = df['Quantity'].quantile(0.99)
     qty_filtered = df[df['Quantity'] <= q99]
     
@@ -160,6 +166,7 @@ def fig_quantity_distribution(df: pd.DataFrame):
 
 def fig_monthly_orders(df: pd.DataFrame):
     """Monthly Orders Volume."""
+    import plotly.express as px
     df_temp = df.copy()
     df_temp['YearMonth'] = df_temp['InvoiceDate'].dt.to_period('M').astype(str)
     monthly_orders = df_temp.groupby('YearMonth')['InvoiceNo'].nunique().reset_index()
@@ -176,6 +183,7 @@ def fig_monthly_orders(df: pd.DataFrame):
 
 def fig_revenue_by_weekday(df: pd.DataFrame):
     """Revenue by Weekday."""
+    import plotly.express as px
     days_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
     weekday_rev = df.groupby('Weekday')['TotalPrice'].sum().reindex(days_order).dropna().reset_index()
     
@@ -191,6 +199,7 @@ def fig_revenue_by_weekday(df: pd.DataFrame):
 
 def fig_revenue_by_hour(df: pd.DataFrame):
     """Revenue by Hour of Day."""
+    import plotly.express as px
     hour_rev = df.groupby('Hour')['TotalPrice'].sum().reset_index()
     
     fig = px.line(
